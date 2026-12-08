@@ -13,7 +13,7 @@ deps:
 generate:
 	cd internal/firewall && go run github.com/cilium/ebpf/cmd/bpf2go \
 		-go-package firewall -target bpfel -tags linux -no-strip \
-		-type event -type lpm_key -type settings \
+		-type event -type lpm_key -type lpm_key6 -type settings \
 		firewall ../../bpf/firewall.bpf.c -- $(BPF_CFLAGS)
 
 build:

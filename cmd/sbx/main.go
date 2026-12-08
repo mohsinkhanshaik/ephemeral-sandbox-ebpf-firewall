@@ -13,20 +13,34 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
 	"os/signal"
 	"os/user"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/mohsinkhanshaik/ephemeral-sandbox-ebpf-firewall/internal/firewall"
+	"github.com/mohsinkhanshaik/ephemeral-sandbox-ebpf-firewall/internal/harden"
 	"github.com/mohsinkhanshaik/ephemeral-sandbox-ebpf-firewall/internal/policy"
 	"github.com/mohsinkhanshaik/ephemeral-sandbox-ebpf-firewall/internal/sandbox"
 )
+
+func init() {
+	// The sandbox init must run on the main OS thread: no_new_privs, the
+	// capability bounding set and seccomp are per-thread, and the thread that
+	// sets them is the one that execs the workload.
+	if len(os.Args) > 1 && os.Args[1] == harden.Arg {
+		runtime.LockOSThread()
+	}
+}
 
 var version = "dev"
 
@@ -46,6 +60,14 @@ func main() {
 		os.Exit(2)
 	}
 	switch os.Args[1] {
+	case harden.Arg:
+		args := os.Args[2:]
+		if len(args) > 0 && args[0] == "--" {
+			args = args[1:]
+		}
+		err := harden.Main(args)
+		fmt.Fprintf(os.Stderr, "sbx: sandbox init: %v\n", err)
+		os.Exit(125)
 	case "run":
 		os.Exit(run(os.Args[2:]))
 	case "check":
@@ -66,18 +88,79 @@ func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
 func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
 type summary struct {
-	Sandbox  string `json:"sandbox"`
-	ExitCode int    `json:"exit_code"`
-	Reason   string `json:"reason"`
-	Duration string `json:"duration"`
+	Sandbox   string `json:"sandbox"`
+	ExitCode  int    `json:"exit_code"`
+	Reason    string `json:"reason"`
+	Duration  string `json:"duration"`
+	AuditOnly bool   `json:"audit_only,omitempty"`
 	firewall.Stats
 	sandbox.Usage
+	// Denied lists the most frequent blocked (or, in audit mode, would-be
+	// blocked) destinations: a ready-made starting point for --allow rules.
+	Denied []deniedDest `json:"denied,omitempty"`
+}
+
+type deniedDest struct {
+	Dst   string `json:"dst"`
+	Proto string `json:"proto"`
+	Count int    `json:"count"`
+}
+
+// deniedSet counts distinct denied destinations, bounded so a scanning
+// workload cannot grow it without limit.
+type deniedSet struct {
+	mu sync.Mutex
+	m  map[deniedDest]int
+}
+
+const maxDeniedTracked = 1024
+
+func (d *deniedSet) add(e firewall.Event) {
+	if e.Verdict == "allow" {
+		return
+	}
+	k := deniedDest{Dst: e.Dst, Proto: e.Proto}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.m == nil {
+		d.m = map[deniedDest]int{}
+	}
+	if _, ok := d.m[k]; ok || len(d.m) < maxDeniedTracked {
+		d.m[k]++
+	}
+}
+
+func (d *deniedSet) top(n int) []deniedDest {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]deniedDest, 0, len(d.m))
+	for k, c := range d.m {
+		k.Count = c
+		out = append(out, k)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Dst < out[j].Dst
+	})
+	if len(out) > n {
+		out = out[:n]
+	}
+	return out
 }
 
 func run(args []string) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	var allows multiFlag
-	fs.Var(&allows, "allow", "allow egress to `ADDR[/BITS][:PORT]` or HOST:PORT (repeatable)")
+	fs.Var(&allows, "allow", "allow egress to `ADDR[/BITS][:PORT]`, [IPV6[/BITS]]:PORT or HOST:PORT (repeatable)")
+	var allowFiles multiFlag
+	fs.Var(&allowFiles, "allow-file", "read --allow rules from `FILE`, one per line, # comments (repeatable)")
+	auditOnly := fs.Bool("audit-only", false, "do not block anything; log and summarize what would be denied")
+	auditLog := fs.String("audit-log", "", "also append egress events and the summary as JSON lines to `FILE`")
+	readOnly := fs.Bool("read-only", false, "make the host filesystem read-only inside the sandbox (the workspace stays writable)")
+	noSeccomp := fs.Bool("no-seccomp", false, "skip the seccomp filter (e.g. for workloads that need user namespaces)")
+	noHarden := fs.Bool("unsafe-no-harden", false, "exec the workload directly, without the in-sandbox hardening (v0.1 behaviour)")
 	allowDNS := fs.Bool("allow-dns", false, "allow port 53 to the nameservers in /etc/resolv.conf")
 	allowICMP := fs.Bool("allow-icmp", false, "allow ICMP to hosts that are allowed on all ports")
 	noLoopback := fs.Bool("no-loopback", false, "also block 127.0.0.0/8 and ::1")
@@ -117,6 +200,28 @@ func run(args []string) int {
 		}
 		rules = append(rules, r...)
 	}
+	for _, f := range allowFiles {
+		r, err := policy.ParseFile(f, policy.SystemResolver)
+		if err != nil {
+			return fail("invalid --allow-file", err)
+		}
+		rules = append(rules, r...)
+	}
+	if *readOnly && *noHarden {
+		return fail("invalid flags", errors.New("--read-only needs the sandbox hardening; drop --unsafe-no-harden"))
+	}
+
+	// Egress events and the summary go to stderr and, optionally, to a file.
+	var auditOut io.Writer = os.Stderr
+	if *auditLog != "" {
+		f, err := os.OpenFile(*auditLog, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+		if err != nil {
+			return fail("open --audit-log", err)
+		}
+		defer f.Close()
+		auditOut = io.MultiWriter(os.Stderr, f)
+	}
+	elog := slog.New(slog.NewJSONHandler(auditOut, nil))
 	if *allowDNS {
 		f, err := os.Open("/etc/resolv.conf")
 		if err != nil {
@@ -135,6 +240,12 @@ func run(args []string) int {
 		return fail("invalid --user", err)
 	}
 
+	useSeccomp := !*noHarden && !*noSeccomp
+	if useSeccomp && !harden.SeccompSupported {
+		log.Warn("no seccomp filter for this architecture; the rest of the hardening still applies", "arch", runtime.GOARCH)
+		useSeccomp = false
+	}
+
 	id := newID()
 	start := time.Now()
 	sb, err := sandbox.New(sandbox.Config{
@@ -147,6 +258,9 @@ func run(args []string) int {
 		TmpfsSize: *tmpfs,
 		UID:       uid,
 		GID:       gid,
+		Harden:    !*noHarden,
+		ReadOnly:  *readOnly,
+		Seccomp:   useSeccomp,
 	})
 	if sb != nil {
 		defer func() {
@@ -165,6 +279,7 @@ func run(args []string) int {
 		AllowICMP:     *allowICMP,
 		AllowLoopback: !*noLoopback,
 		LogAllowed:    *logAllowed,
+		AuditOnly:     *auditOnly,
 	})
 	if err != nil {
 		return fail("load firewall", err)
@@ -175,11 +290,17 @@ func run(args []string) int {
 	for i, r := range rules {
 		ruleStrs[i] = r.String()
 	}
-	log.Info("sandbox starting", "sandbox", id, "command", command, "allow", ruleStrs, "ttl", ttl.String())
+	log.Info("sandbox starting", "sandbox", id, "command", command, "allow", ruleStrs, "ttl", ttl.String(),
+		"hardened", !*noHarden, "seccomp", useSeccomp, "read_only", *readOnly, "audit_only", *auditOnly)
+	if *auditOnly {
+		log.Warn("audit mode: egress is NOT enforced; denials are only reported", "sandbox", id)
+	}
 
+	var denied deniedSet
 	go func() {
 		_ = fw.Run(func(e firewall.Event) {
-			log.Info("egress", "sandbox", id, "verdict", e.Verdict, "hook", e.Hook, "proto", e.Proto, "dst", e.Dst)
+			denied.add(e)
+			elog.Info("egress", "sandbox", id, "verdict", e.Verdict, "hook", e.Hook, "proto", e.Proto, "dst", e.Dst)
 		})
 	}()
 
@@ -187,7 +308,10 @@ func run(args []string) int {
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigs)
 
-	cmd := sb.Command()
+	cmd, err := sb.Command()
+	if err != nil {
+		return fail("prepare command", err)
+	}
 	if err := cmd.Start(); err != nil {
 		return fail("start command", err)
 	}
@@ -221,15 +345,19 @@ func run(args []string) int {
 	}
 
 	stats, _ := fw.Stats()
+	// Let the reader drain events the workload produced just before exiting.
+	time.Sleep(50 * time.Millisecond)
 	out, _ := json.Marshal(summary{
-		Sandbox:  id,
-		ExitCode: code,
-		Reason:   reason,
-		Duration: time.Since(start).Round(time.Millisecond).String(),
-		Stats:    stats,
-		Usage:    sb.Usage(),
+		Sandbox:   id,
+		ExitCode:  code,
+		Reason:    reason,
+		Duration:  time.Since(start).Round(time.Millisecond).String(),
+		AuditOnly: *auditOnly,
+		Stats:     stats,
+		Usage:     sb.Usage(),
+		Denied:    denied.top(20),
 	})
-	fmt.Fprintln(os.Stderr, string(out))
+	fmt.Fprintln(auditOut, string(out))
 	return code
 }
 

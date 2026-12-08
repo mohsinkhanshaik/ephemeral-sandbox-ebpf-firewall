@@ -33,6 +33,15 @@ jobs:
       - name: Build
         run: make build
 
+      - name: Cross-architecture vet (seccomp tables differ per arch)
+        run: |
+          for arch in arm64 riscv64 386; do
+            GOARCH=$arch go vet ./...
+          done
+
+      - name: Builds on other OSes (policy package and CLI stub)
+        run: GOOS=darwin go build ./... && GOOS=windows go build ./...
+
       - name: End-to-end (real kernel, root)
         run: make e2e
 
