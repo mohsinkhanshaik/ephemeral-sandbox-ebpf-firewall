@@ -12,18 +12,26 @@
 //   2. Packet layer (cgroup_skb/egress): a default-deny backstop for anything
 //      that bypasses the socket hooks (raw sockets, ICMP, unconnected paths).
 //
-// Allowed destinations live in an LPM trie keyed by {port, IPv4 prefix}. Port
-// 0 means "any port". A lookup tries the exact port first, then port 0.
+// Allowed destinations live in LPM tries keyed by {port, prefix}, one for IPv4
+// and one for IPv6. Port 0 means "any port". A lookup tries the exact port
+// first, then port 0. IPv4-mapped IPv6 destinations (dual-stack sockets) are
+// checked against the IPv4 policy.
+//
+// In audit mode nothing is blocked: decisions that would have been denials are
+// counted and reported with verdict "audit", which makes it easy to learn the
+// policy a workload needs.
 
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/in.h>
 #include <linux/ip.h>
+#include <linux/ipv6.h>
 #include <bpf/bpf_endian.h>
 #include <bpf/bpf_helpers.h>
 
 #define VERDICT_DENY 0
 #define VERDICT_ALLOW 1
+#define VERDICT_AUDIT 2 // would have been denied; audit mode let it through
 
 #define STAT_CONN_DENIED 0
 #define STAT_CONN_ALLOWED 1
@@ -47,20 +55,30 @@ struct lpm_key {
 	__u32 addr; // network byte order
 };
 
+struct lpm_key6 {
+	__u32 prefixlen; // 32 + CIDR bits
+	__u16 port;      // network byte order, 0 = any port
+	__u16 pad;
+	__u32 addr[4];   // network byte order
+};
+
 struct event {
 	__u64 ts_ns;
-	__u32 daddr; // network byte order (0 for IPv6)
+	__u32 daddr; // IPv4, network byte order
 	__u16 dport; // network byte order
 	__u8 hook;
 	__u8 verdict;
 	__u8 proto;
-	__u8 pad[7];
+	__u8 family; // 4 or 6
+	__u8 pad[6];
+	__u32 daddr6[4]; // IPv6, network byte order
 };
 
 struct settings {
 	__u32 allow_icmp;
 	__u32 log_allowed;
 	__u32 allow_loopback;
+	__u32 audit_only;
 };
 
 struct {
@@ -70,6 +88,14 @@ struct {
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__uint(max_entries, 1024);
 } allow_v4 SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__type(key, struct lpm_key6);
+	__type(value, __u8);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(max_entries, 1024);
+} allow_v6 SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -121,7 +147,32 @@ static __always_inline int allowed_v4(__u32 daddr, __u16 dport)
 	return bpf_map_lookup_elem(&allow_v4, &k) != NULL;
 }
 
-static __always_inline void emit(__u8 hook, __u8 verdict, __u8 proto, __u32 daddr, __u16 dport)
+static __always_inline int allowed_v6(const __u32 addr[4], __u16 dport)
+{
+	struct lpm_key6 k = {
+		.prefixlen = 32 + 128,
+		.port = dport,
+		.pad = 0,
+	};
+
+	k.addr[0] = addr[0];
+	k.addr[1] = addr[1];
+	k.addr[2] = addr[2];
+	k.addr[3] = addr[3];
+	if (bpf_map_lookup_elem(&allow_v6, &k))
+		return 1;
+	k.port = 0;
+	return bpf_map_lookup_elem(&allow_v6, &k) != NULL;
+}
+
+// ::ffff:a.b.c.d
+static __always_inline int is_v4_mapped(const __u32 addr[4])
+{
+	return addr[0] == 0 && addr[1] == 0 && addr[2] == bpf_htonl(0x0000ffff);
+}
+
+static __always_inline void emit(__u8 hook, __u8 verdict, __u8 proto, __u8 family, __u32 daddr,
+				 const __u32 *daddr6, __u16 dport)
 {
 	struct event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
 	if (!e)
@@ -133,39 +184,61 @@ static __always_inline void emit(__u8 hook, __u8 verdict, __u8 proto, __u32 dadd
 	e->hook = hook;
 	e->verdict = verdict;
 	e->proto = proto;
+	e->family = family;
 	__builtin_memset(e->pad, 0, sizeof(e->pad));
+	if (daddr6) {
+		e->daddr6[0] = daddr6[0];
+		e->daddr6[1] = daddr6[1];
+		e->daddr6[2] = daddr6[2];
+		e->daddr6[3] = daddr6[3];
+	} else {
+		__builtin_memset(e->daddr6, 0, sizeof(e->daddr6));
+	}
 	bpf_ringbuf_submit(e, 0);
+}
+
+// verdict turns a policy decision into the program's return value, honouring
+// audit mode, and records it.
+static __always_inline int verdict(int ok, struct settings *s, __u32 stat_ok, __u32 stat_bad, __u8 hook,
+				   __u8 proto, __u8 family, __u32 daddr, const __u32 *daddr6, __u16 dport)
+{
+	int audit = s && s->audit_only;
+
+	count(ok ? stat_ok : stat_bad);
+	if (!ok)
+		emit(hook, audit ? VERDICT_AUDIT : VERDICT_DENY, proto, family, daddr, daddr6, dport);
+	else if (s && s->log_allowed)
+		emit(hook, VERDICT_ALLOW, proto, family, daddr, daddr6, dport);
+	return ok || audit;
 }
 
 static __always_inline int decide_v4(struct bpf_sock_addr *ctx, __u8 hook)
 {
 	__u32 daddr = ctx->user_ip4;
 	__u16 dport = (__u16)ctx->user_port;
-	__u8 proto = (__u8)ctx->protocol;
-	struct settings *s = get_settings();
 	int ok = allowed_v4(daddr, dport);
 
-	count(ok ? STAT_CONN_ALLOWED : STAT_CONN_DENIED);
-	if (!ok || (s && s->log_allowed))
-		emit(hook, ok ? VERDICT_ALLOW : VERDICT_DENY, proto, daddr, dport);
-	return ok;
-}
-
-static __always_inline int is_v6_loopback(struct bpf_sock_addr *ctx)
-{
-	return ctx->user_ip6[0] == 0 && ctx->user_ip6[1] == 0 && ctx->user_ip6[2] == 0 &&
-	       ctx->user_ip6[3] == bpf_htonl(1);
+	return verdict(ok, get_settings(), STAT_CONN_ALLOWED, STAT_CONN_DENIED, hook, (__u8)ctx->protocol, 4,
+		       daddr, NULL, dport);
 }
 
 static __always_inline int decide_v6(struct bpf_sock_addr *ctx, __u8 hook)
 {
-	struct settings *s = get_settings();
-	int ok = s && s->allow_loopback && is_v6_loopback(ctx);
+	__u32 daddr[4];
+	__u16 dport = (__u16)ctx->user_port;
+	int ok;
 
-	count(ok ? STAT_CONN_ALLOWED : STAT_CONN_DENIED);
-	if (!ok)
-		emit(hook, VERDICT_DENY, (__u8)ctx->protocol, 0, (__u16)ctx->user_port);
-	return ok;
+	daddr[0] = ctx->user_ip6[0];
+	daddr[1] = ctx->user_ip6[1];
+	daddr[2] = ctx->user_ip6[2];
+	daddr[3] = ctx->user_ip6[3];
+	if (is_v4_mapped(daddr))
+		ok = allowed_v4(daddr[3], dport);
+	else
+		ok = allowed_v6(daddr, dport);
+
+	return verdict(ok, get_settings(), STAT_CONN_ALLOWED, STAT_CONN_DENIED, hook, (__u8)ctx->protocol, 6,
+		       0, daddr, dport);
 }
 
 SEC("cgroup/connect4")
@@ -180,7 +253,6 @@ int sbx_sendmsg4(struct bpf_sock_addr *ctx)
 	return decide_v4(ctx, HOOK_SENDMSG4);
 }
 
-// IPv6 egress is denied except loopback; the policy language is IPv4-only.
 SEC("cgroup/connect6")
 int sbx_connect6(struct bpf_sock_addr *ctx)
 {
@@ -193,6 +265,42 @@ int sbx_sendmsg6(struct bpf_sock_addr *ctx)
 	return decide_v6(ctx, HOOK_SENDMSG6);
 }
 
+static __always_inline int egress_v6(struct __sk_buff *skb, struct settings *s)
+{
+	struct ipv6hdr ip6h;
+	__u32 dst[4];
+	__u16 dport = 0;
+	int ok = 0;
+
+	if (bpf_skb_load_bytes(skb, 0, &ip6h, sizeof(ip6h)) < 0)
+		goto drop;
+	__builtin_memcpy(dst, &ip6h.daddr, sizeof(dst));
+
+	if (ip6h.nexthdr == IPPROTO_TCP || ip6h.nexthdr == IPPROTO_UDP) {
+		__u16 ports[2];
+
+		if (bpf_skb_load_bytes(skb, sizeof(ip6h), ports, sizeof(ports)) < 0)
+			goto drop;
+		dport = ports[1];
+		ok = is_v4_mapped(dst) ? allowed_v4(dst[3], dport) : allowed_v6(dst, dport);
+	} else if (ip6h.nexthdr == IPPROTO_ICMPV6) {
+		ok = s && s->allow_icmp && allowed_v6(dst, 0);
+	} else {
+		// Extension headers or other protocols: we do not walk the header
+		// chain, so only pass if the host is allowed on every port.
+		ok = allowed_v6(dst, 0);
+	}
+	if (ok)
+		return 1;
+	count(STAT_PKT_DROPPED);
+	emit(HOOK_EGRESS, (s && s->audit_only) ? VERDICT_AUDIT : VERDICT_DENY, ip6h.nexthdr, 6, 0, dst, dport);
+	return s && s->audit_only;
+
+drop:
+	count(STAT_PKT_DROPPED);
+	return s && s->audit_only;
+}
+
 SEC("cgroup_skb/egress")
 int sbx_egress(struct __sk_buff *skb)
 {
@@ -201,17 +309,8 @@ int sbx_egress(struct __sk_buff *skb)
 	__u16 dport = 0;
 	int ok = 0;
 
-	if (skb->protocol == bpf_htons(ETH_P_IPV6)) {
-		__u32 dst[4];
-
-		if (bpf_skb_load_bytes(skb, 24, dst, sizeof(dst)) < 0)
-			goto drop;
-		ok = s && s->allow_loopback && dst[0] == 0 && dst[1] == 0 && dst[2] == 0 &&
-		     dst[3] == bpf_htonl(1);
-		if (!ok)
-			goto drop;
-		return 1;
-	}
+	if (skb->protocol == bpf_htons(ETH_P_IPV6))
+		return egress_v6(skb, s);
 	if (skb->protocol != bpf_htons(ETH_P_IP))
 		return 1;
 
@@ -240,12 +339,13 @@ int sbx_egress(struct __sk_buff *skb)
 		return 1;
 
 	count(STAT_PKT_DROPPED);
-	emit(HOOK_EGRESS, VERDICT_DENY, iph.protocol, iph.daddr, dport);
-	return 0;
+	emit(HOOK_EGRESS, (s && s->audit_only) ? VERDICT_AUDIT : VERDICT_DENY, iph.protocol, 4, iph.daddr, NULL,
+	     dport);
+	return s && s->audit_only;
 
 drop:
 	count(STAT_PKT_DROPPED);
-	return 0;
+	return s && s->audit_only;
 }
 
 char _license[] SEC("license") = "Dual MIT/GPL";

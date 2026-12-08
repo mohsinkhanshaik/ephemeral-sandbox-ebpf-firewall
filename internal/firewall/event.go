@@ -45,6 +45,8 @@ func protoName(p uint8) string {
 		return "tcp"
 	case 17:
 		return "udp"
+	case 58:
+		return "icmpv6"
 	case 0:
 		return "ip"
 	}
@@ -52,8 +54,11 @@ func protoName(p uint8) string {
 }
 
 func verdictName(v uint8) string {
-	if v == 1 {
+	switch v {
+	case 1:
 		return "allow"
+	case 2:
+		return "audit" // would have been denied; audit mode let it through
 	}
 	return "deny"
 }

@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/mohsinkhanshaik/ephemeral-sandbox-ebpf-firewall/internal/harden"
 )
 
 // CgroupRoot is where sandbox cgroups are created.
@@ -33,6 +35,16 @@ type Config struct {
 	CPUs      float64 // 0 = unlimited; 0.5 = half a core
 	TmpfsSize string  // e.g. "256m"
 	UID, GID  int     // -1 = inherit
+
+	// Harden runs the workload through the sandbox init (package harden):
+	// fresh /proc, read-only /sys, capability drop, no_new_privs, seccomp.
+	// When false the workload is exec'd directly, as in sbx v0.1.
+	Harden bool
+	// ReadOnly makes the host filesystem read-only inside the sandbox
+	// (needs Harden). The workspace stays writable.
+	ReadOnly bool
+	// Seccomp enables the seccomp filter (needs Harden).
+	Seccomp bool
 }
 
 // Sandbox is a created but not necessarily running sandbox.
@@ -139,8 +151,18 @@ func (s *Sandbox) applyLimits() error {
 
 // Command builds the process. It starts directly inside the sandbox cgroup
 // (clone3 CLONE_INTO_CGROUP), so the firewall applies from its first syscall.
-func (s *Sandbox) Command() *exec.Cmd {
-	cmd := exec.Command(s.cfg.Command[0], s.cfg.Command[1:]...)
+func (s *Sandbox) Command() (*exec.Cmd, error) {
+	if s.cfg.ReadOnly && !s.cfg.Harden {
+		return nil, errors.New("a read-only root needs the sandbox init (do not combine with --unsafe-no-harden)")
+	}
+	var cmd *exec.Cmd
+	if s.cfg.Harden {
+		// The sbx binary itself becomes the sandbox's first process, hardens
+		// it from the inside and then execs the workload.
+		cmd = exec.Command("/proc/self/exe", append([]string{harden.Arg, "--"}, s.cfg.Command...)...)
+	} else {
+		cmd = exec.Command(s.cfg.Command[0], s.cfg.Command[1:]...)
+	}
 	cmd.Dir = s.Workdir
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.Env = append([]string{
@@ -156,6 +178,26 @@ func (s *Sandbox) Command() *exec.Cmd {
 		CgroupFD:    int(s.cgDir.Fd()),
 		Pdeathsig:   syscall.SIGKILL,
 	}
+	if s.cfg.Harden {
+		keep := harden.DefaultRootCaps
+		if s.cfg.UID >= 0 {
+			keep = nil // a non-root workload keeps no capabilities at all
+		}
+		env, err := harden.Config{
+			Hostname: "sbx-" + s.cfg.ID,
+			UID:      s.cfg.UID,
+			GID:      s.cfg.GID,
+			Workdir:  s.Workdir,
+			ReadOnly: s.cfg.ReadOnly,
+			KeepCaps: keep,
+			Seccomp:  s.cfg.Seccomp,
+		}.Env()
+		if err != nil {
+			return nil, err
+		}
+		cmd.Env = append(cmd.Env, env)
+		return cmd, nil
+	}
 	if s.cfg.UID >= 0 {
 		cmd.SysProcAttr.Credential = &syscall.Credential{
 			Uid:         uint32(s.cfg.UID),
@@ -163,7 +205,7 @@ func (s *Sandbox) Command() *exec.Cmd {
 			NoSetGroups: true,
 		}
 	}
-	return cmd
+	return cmd, nil
 }
 
 // Kill terminates every process in the sandbox, including any that escaped

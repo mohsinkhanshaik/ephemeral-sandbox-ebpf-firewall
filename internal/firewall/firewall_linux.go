@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"strconv"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -29,6 +28,8 @@ type Options struct {
 	AllowICMP     bool
 	AllowLoopback bool
 	LogAllowed    bool
+	// AuditOnly reports what would be denied without blocking anything.
+	AuditOnly bool
 }
 
 // Firewall is a loaded and attached set of eBPF programs for one sandbox.
@@ -71,6 +72,7 @@ func Load(opts Options) (*Firewall, error) {
 		AllowIcmp:     b2u(opts.AllowICMP),
 		LogAllowed:    b2u(opts.LogAllowed),
 		AllowLoopback: b2u(opts.AllowLoopback),
+		AuditOnly:     b2u(opts.AuditOnly),
 	}
 	if err := fw.objs.SettingsMap.Put(uint32(0), settings); err != nil {
 		return nil, fmt.Errorf("write settings: %w", err)
@@ -78,12 +80,18 @@ func Load(opts Options) (*Firewall, error) {
 
 	rules := opts.Rules
 	if opts.AllowLoopback {
-		rules = append(append([]policy.Rule{}, rules...), policy.Loopback())
+		rules = append(append([]policy.Rule{}, rules...), policy.Loopback(), policy.Loopback6())
 	}
 	for _, r := range rules {
-		k := r.Key()
-		key := firewallLpmKey{Prefixlen: k.Prefixlen, Port: k.Port, Addr: k.Addr}
-		if err := fw.objs.AllowV4.Put(key, uint8(1)); err != nil {
+		var err error
+		if r.Is6() {
+			k := r.Key6()
+			err = fw.objs.AllowV6.Put(firewallLpmKey6{Prefixlen: k.Prefixlen, Port: k.Port, Addr: k.Addr}, uint8(1))
+		} else {
+			k := r.Key()
+			err = fw.objs.AllowV4.Put(firewallLpmKey{Prefixlen: k.Prefixlen, Port: k.Port, Addr: k.Addr}, uint8(1))
+		}
+		if err != nil {
 			return nil, fmt.Errorf("write rule %s: %w", r, err)
 		}
 	}
@@ -141,10 +149,13 @@ func (fw *Firewall) Run(fn func(Event)) error {
 
 func toEvent(raw firewallEvent) Event {
 	port := policy.Ntohs(raw.Dport)
-	dst := "[::]:" + strconv.Itoa(int(port))
-	if raw.Hook != 3 && raw.Hook != 4 {
-		dst = netip.AddrPortFrom(policy.AddrFromKernel(raw.Daddr), port).String()
+	var addr netip.Addr
+	if raw.Family == 6 {
+		addr = policy.Addr6FromKernel(raw.Daddr6)
+	} else {
+		addr = policy.AddrFromKernel(raw.Daddr)
 	}
+	dst := netip.AddrPortFrom(addr, port).String()
 	return Event{
 		Time:    time.Now(),
 		Hook:    hookName(raw.Hook),
