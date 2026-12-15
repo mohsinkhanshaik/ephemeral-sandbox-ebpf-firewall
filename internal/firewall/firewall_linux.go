@@ -30,6 +30,10 @@ type Options struct {
 	LogAllowed    bool
 	// AuditOnly reports what would be denied without blocking anything.
 	AuditOnly bool
+	// DNSProxyPort, if set, redirects all of the sandbox's port-53 traffic
+	// to the DNS proxy on 127.0.0.1 (and [::1] if DNSProxyIPv6) at this port.
+	DNSProxyPort uint16
+	DNSProxyIPv6 bool
 }
 
 // Firewall is a loaded and attached set of eBPF programs for one sandbox.
@@ -74,6 +78,14 @@ func Load(opts Options) (*Firewall, error) {
 		AllowLoopback: b2u(opts.AllowLoopback),
 		AuditOnly:     b2u(opts.AuditOnly),
 	}
+	if opts.DNSProxyPort != 0 {
+		settings.DnsRedirect = 1
+		settings.DnsIp4 = policy.AddrToKernel(netip.MustParseAddr("127.0.0.1"))
+		settings.DnsPort = policy.Htons(opts.DNSProxyPort)
+		if opts.DNSProxyIPv6 {
+			settings.DnsIp6 = policy.Addr6ToKernel(netip.IPv6Loopback())
+		}
+	}
 	if err := fw.objs.SettingsMap.Put(uint32(0), settings); err != nil {
 		return nil, fmt.Errorf("write settings: %w", err)
 	}
@@ -83,16 +95,8 @@ func Load(opts Options) (*Firewall, error) {
 		rules = append(append([]policy.Rule{}, rules...), policy.Loopback(), policy.Loopback6())
 	}
 	for _, r := range rules {
-		var err error
-		if r.Is6() {
-			k := r.Key6()
-			err = fw.objs.AllowV6.Put(firewallLpmKey6{Prefixlen: k.Prefixlen, Port: k.Port, Addr: k.Addr}, uint8(1))
-		} else {
-			k := r.Key()
-			err = fw.objs.AllowV4.Put(firewallLpmKey{Prefixlen: k.Prefixlen, Port: k.Port, Addr: k.Addr}, uint8(1))
-		}
-		if err != nil {
-			return nil, fmt.Errorf("write rule %s: %w", r, err)
+		if err := fw.Allow(r); err != nil {
+			return nil, err
 		}
 	}
 
@@ -106,6 +110,16 @@ func Load(opts Options) (*Firewall, error) {
 		{"connect6", fw.objs.SbxConnect6, ebpf.AttachCGroupInet6Connect},
 		{"sendmsg6", fw.objs.SbxSendmsg6, ebpf.AttachCGroupUDP6Sendmsg},
 		{"egress", fw.objs.SbxEgress, ebpf.AttachCGroupInetEgress},
+	}
+	if opts.DNSProxyPort != 0 {
+		attach = append(attach, []struct {
+			name string
+			prog *ebpf.Program
+			typ  ebpf.AttachType
+		}{
+			{"recvmsg4", fw.objs.SbxRecvmsg4, ebpf.AttachCGroupUDP4Recvmsg},
+			{"recvmsg6", fw.objs.SbxRecvmsg6, ebpf.AttachCGroupUDP6Recvmsg},
+		}...)
 	}
 	for _, a := range attach {
 		l, err := link.AttachCgroup(link.CgroupOptions{
@@ -127,6 +141,23 @@ func Load(opts Options) (*Firewall, error) {
 
 	ok = true
 	return fw, nil
+}
+
+// Allow adds a rule to the live policy. It is safe to call while the
+// sandbox runs (the DNS proxy does, for addresses of allowed names).
+func (fw *Firewall) Allow(r policy.Rule) error {
+	var err error
+	if r.Is6() {
+		k := r.Key6()
+		err = fw.objs.AllowV6.Put(firewallLpmKey6{Prefixlen: k.Prefixlen, Port: k.Port, Addr: k.Addr}, uint8(1))
+	} else {
+		k := r.Key()
+		err = fw.objs.AllowV4.Put(firewallLpmKey{Prefixlen: k.Prefixlen, Port: k.Port, Addr: k.Addr}, uint8(1))
+	}
+	if err != nil {
+		return fmt.Errorf("write rule %s: %w", r, err)
+	}
+	return nil
 }
 
 // Run delivers events to fn until Close is called.

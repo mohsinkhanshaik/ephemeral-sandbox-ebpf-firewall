@@ -62,8 +62,10 @@ rc=$?
 # ---------------------------------------------------------------------------
 work=$(mktemp -d)
 srv=""
+dnssrv=""
 cleanup() {
   [[ -n "$srv" ]] && kill "$srv" 2>/dev/null
+  [[ -n "$dnssrv" ]] && kill "$dnssrv" 2>/dev/null
   ip link del hsbx0 2>/dev/null
   rm -rf "$work" /etc/sbx-ro-test /dev/shm/sbx-shm-test
 }
@@ -104,6 +106,99 @@ grep -q '"verdict":"audit"' "$work/audit.jsonl" && grep -q "\"dst\":\"$v4:$port\
 "$BIN" run -- curl -sS --max-time 5 -o /dev/null "http://$v4:$port" 2>"$work/sum.txt"
 grep -q "\"denied\":\[{\"dst\":\"$v4:$port\",\"proto\":\"tcp\"" "$work/sum.txt" &&
   ok "summary lists denied destinations" || bad "summary has no denied list: $(tail -1 "$work/sum.txt")"
+
+echo "== DNS name rules (filtering DNS proxy)"
+# Upstream: a tiny resolver that answers *.sbx.test with the local addresses
+# and logs every name it is asked, so we can prove denied names never reach it.
+cat >"$work/dns.py" <<'PYEOF'
+import socket, struct, sys, threading
+host, port, logf = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+def answer(q):
+    i, labels = 12, []
+    while q[i]:
+        labels.append(q[i + 1:i + 1 + q[i]].decode()); i += 1 + q[i]
+    name = ".".join(labels).lower(); qtype = struct.unpack(">H", q[i + 1:i + 3])[0]; end = i + 5
+    with open(logf, "a") as f: f.write(name + "\n")
+    hdr = bytearray(q[:12]); hdr[2] = 0x81; hdr[3] = 0x80; hdr[4:6] = b"\0\1"; hdr[6:12] = b"\0" * 6
+    if not name.endswith(".sbx.test"):
+        hdr[3] = 0x83
+        return bytes(hdr) + q[12:end]
+    rr = b""
+    if qtype == 1:
+        rr = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + socket.inet_aton(sys.argv[4])
+    elif qtype == 28:
+        rr = b"\xc0\x0c" + struct.pack(">HHIH", 28, 1, 60, 16) + socket.inet_pton(socket.AF_INET6, sys.argv[5])
+    hdr[6:8] = struct.pack(">H", 1 if rr else 0)
+    return bytes(hdr) + q[12:end] + rr
+def udp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((host, port))
+    while True:
+        q, a = s.recvfrom(4096); s.sendto(answer(q), a)
+def tcp_conn(c):
+    with c:
+        n = struct.unpack(">H", c.recv(2))[0]; r = answer(c.recv(n)); c.sendall(struct.pack(">H", len(r)) + r)
+t = socket.socket(); t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); t.bind((host, port)); t.listen()
+threading.Thread(target=udp, daemon=True).start()
+while True:
+    c, _ = t.accept(); threading.Thread(target=tcp_conn, args=(c,), daemon=True).start()
+PYEOF
+# A raw DNS query to any resolver, over UDP or TCP; prints "rcode answers from".
+cat >"$work/q.py" <<'PYEOF'
+import socket, struct, sys
+name, srv, proto = sys.argv[1], sys.argv[2], sys.argv[3]
+q = struct.pack(">HHHHHH", 0x4242, 0x0100, 1, 0, 0, 0)
+q += b"".join(bytes([len(l)]) + l.encode() for l in name.split(".")) + b"\0" + struct.pack(">HH", 1, 1)
+if proto == "udp":
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(5); s.sendto(q, (srv, 53)); r, frm = s.recvfrom(4096)
+else:
+    s = socket.create_connection((srv, 53), timeout=5); s.sendall(struct.pack(">H", len(q)) + q)
+    n = struct.unpack(">H", s.recv(2))[0]; r = s.recv(n); frm = s.getpeername()
+print(r[3] & 15, struct.unpack(">H", r[6:8])[0], frm[0])
+PYEOF
+chmod 644 "$work/dns.py" "$work/q.py"; chmod 755 "$work"
+python3 "$work/dns.py" $v4 5353 "$work/upstream.log" $v4 $v6 &
+dnssrv=$!
+sleep 0.5
+up="--dns-upstream $v4:5353"
+# Resolve a name through the system resolver (glibc), then connect to it.
+rc='import socket,sys; f=socket.AF_INET6 if len(sys.argv)>3 else socket.AF_INET; a=socket.getaddrinfo(sys.argv[1], int(sys.argv[2]), f, socket.SOCK_STREAM)[0][4]; socket.create_connection(a[:2], timeout=5)'
+get $up --allow-name "api.sbx.test:$port" -- python3 -c "$rc" api.sbx.test $port &&
+  ok "allowed name resolves through the proxy and connects" || bad "allowed name did not resolve/connect"
+get $up --allow-name "api.sbx.test:$port" -- python3 -c "import socket; socket.getaddrinfo('c2VjcmV0.exfil.sbx.test', 80)" &&
+  bad "a name outside the policy resolved" || ok "names outside the policy get NXDOMAIN"
+if grep -q api.sbx.test "$work/upstream.log" && ! grep -q exfil "$work/upstream.log"; then
+  ok "denied names never leave the host (no DNS exfiltration)"
+else
+  bad "upstream log: $(sort -u "$work/upstream.log" | tr '\n' ' ')"
+fi
+get $up --allow-name "api.sbx.test:$port" -- curl -sS --max-time 5 -o /dev/null "http://$v4:$port" &&
+  bad "address reachable before its name was resolved" || ok "address stays blocked until its name is resolved"
+get $up --allow-name "api.sbx.test:$port" -- python3 -c "
+import socket,sys
+a=socket.getaddrinfo('api.sbx.test', 9, socket.AF_INET, socket.SOCK_STREAM)[0][4]
+try: socket.create_connection(a[:2], timeout=5)
+except PermissionError: sys.exit(0)
+except OSError: sys.exit(1)
+sys.exit(1)" && ok "learned address only opens the rule's port" || bad "learned address open on other ports"
+get $up --no-loopback --allow-name "api.sbx.test:$port" -- python3 -c "$rc" api.sbx.test $port &&
+  ok "the proxy stays reachable with --no-loopback" || bad "--no-loopback broke the DNS proxy"
+get $up --allow "*.sbx.test:$port" -- python3 -c "$rc" deep.api.sbx.test $port &&
+  ok "wildcard --allow '*.sbx.test:$port'" || bad "wildcard name rule did not allow"
+get $up --allow-name "v6.sbx.test:$port" -- python3 -c "$rc" v6.sbx.test $port 6 &&
+  ok "AAAA answers open IPv6 destinations" || bad "IPv6 name rule did not connect"
+out=$(get $up --allow-name "api.sbx.test:$port" -- python3 "$work/q.py" api.sbx.test 9.9.9.9 udp)
+[[ "$out" == "0 1 9.9.9.9" ]] && ok "DNS to any resolver is captured; the reply appears to come from it ($out)" ||
+  bad "redirected UDP query: '$out'"
+out=$(get $up --allow-name "api.sbx.test:$port" -- python3 "$work/q.py" exfil.sbx.test 9.9.9.9 udp)
+[[ "$out" == "3 0 9.9.9.9" ]] && ok "direct query for a denied name to 9.9.9.9 gets NXDOMAIN" || bad "direct denied query: '$out'"
+out=$(get $up --allow-name "api.sbx.test:$port" -- python3 "$work/q.py" api.sbx.test 9.9.9.9 tcp)
+[[ "$out" == 0\ 1\ * ]] && ok "DNS over TCP goes through the proxy too" || bad "TCP query: '$out'"
+"$BIN" run $up --allow-name "api.sbx.test:$port" --audit-log "$work/dns-audit.jsonl" -- \
+  python3 -c "import socket; socket.getaddrinfo('nope.sbx.test', 80)" 2>/dev/null
+grep -q '"msg":"dns".*"verdict":"deny".*"name":"nope.sbx.test"' "$work/dns-audit.jsonl" &&
+  grep -q '{"dst":"nope.sbx.test","proto":"dns"' "$work/dns-audit.jsonl" &&
+  ok "denied lookups are logged and listed in the summary" || bad "DNS audit log: $(cat "$work/dns-audit.jsonl")"
+get $up -- true && bad "--dns-upstream accepted without name rules" || ok "--dns-upstream needs name rules"
 
 echo "== in-sandbox hardening"
 n=$(get -- sh -c 'ls /proc | grep -c "^[0-9]"')
