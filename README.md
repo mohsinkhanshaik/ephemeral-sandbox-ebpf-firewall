@@ -5,7 +5,7 @@
 `sbx` runs untrusted or AI-generated code in a **short-lived sandbox** whose network egress is enforced **in the kernel with eBPF**. Each sandbox gets its own cgroup v2, its own copy of the firewall programs and maps, a throwaway tmpfs workspace, resource limits and a hard TTL. Inside, the workload runs behind a seccomp filter, with no_new_privs, a reduced capability set, its own `/proc` and a read-only `/sys`, so it cannot climb out of the firewalled cgroup, even as root. When the sandbox ends, everything it created is gone.
 
 ```bash
-sudo sbx run --allow api.openai.com:443 --allow-dns --ttl 5m --memory 1G -- python3 agent.py
+sudo sbx run --allow-name api.openai.com:443 --ttl 5m --memory 1G -- python3 agent.py
 ```
 
 ## Why
@@ -50,6 +50,26 @@ flowchart LR
 
 `--unsafe-no-harden` skips all of this and execs the workload directly, as v0.1 did.
 
+**Name rules and the filtering DNS proxy.** IP rules are exact, but most services are known by name, and their addresses change (CDNs, cloud load balancers). With `--allow-name api.github.com:443` or `--allow '*.githubusercontent.com:443'`, sbx starts a DNS proxy on loopback for the sandbox:
+
+```mermaid
+flowchart LR
+    W["workload<br/>getaddrinfo()"] -->|"UDP/TCP :53 to any resolver"| C["cgroup/connect, sendmsg<br/>redirect to 127.0.0.1:proxy"]
+    C --> P["sbx DNS proxy"]
+    P -->|allowed name| U["upstream resolver"]
+    U -->|"A / AAAA"| P
+    P -->|"1. add answers to the allow trie (rule's port)"| M["LPM trie"]
+    P -->|"2. answer"| R["cgroup/recvmsg<br/>source = original resolver"]
+    R --> W
+    P -->|"other names: NXDOMAIN,<br/>never forwarded"| W
+```
+
+- Every port-53 connect or send from the sandbox is redirected in the kernel, whatever resolver the workload chose (`dig @8.8.8.8` included). The original destination is kept per socket, and `cgroup/recvmsg4/6` make the reply appear to come from it, so stub resolvers that check the source (glibc does) accept it.
+- Only names matching a rule are forwarded upstream. Everything else gets `NXDOMAIN` and **never leaves the host**, so DNS cannot be used as an exfiltration channel (`<secret>.attacker.com` lookups), which a plain `--allow-dns` cannot stop.
+- The addresses in an allowed answer are added to the firewall, on the rule's port only, **before** the answer is returned, so the workload's next `connect()` succeeds. An address is never reachable before its name was resolved.
+- `nscd` and systemd-resolved's varlink socket are masked inside the sandbox, so lookups cannot skip the proxy.
+- In `--audit-only` mode every name is forwarded and unmatched ones are logged with verdict `audit`, which shows which names a workload needs.
+
 **No race at startup.** The workload is spawned straight into its cgroup with `clone3(CLONE_INTO_CGROUP)` *after* the programs are attached, so there is no window where it runs unfiltered.
 
 **Guaranteed teardown.** TTL expiry, Ctrl-C, or the workload forking into the background all end the same way: `cgroup.kill` (or SIGKILL per PID on kernels < 5.14), wait until `cgroup.procs` is empty, `rmdir` the cgroup, detach the eBPF links, unmount and delete the workspace.
@@ -58,6 +78,7 @@ flowchart LR
 
 - Default-deny IPv4 **and IPv6** egress with CIDR, host, port and hostname (A + AAAA) rules (`--allow`)
 - Policy files (`--allow-file`): one rule per line, `#` comments, every bad line reported
+- **Name rules** (`--allow-name NAME[:PORT]`, or `--allow '*.DOMAIN:PORT'`, or in policy files): enforced by a filtering DNS proxy, so names that rotate addresses just work, and names outside the policy cannot be resolved or used to leak data. `--dns-upstream` picks the resolver it forwards to (default: `/etc/resolv.conf`).
 - `--allow-dns` reads `/etc/resolv.conf` and opens only port 53 to those resolvers (v4 and v6)
 - **Audit mode** (`--audit-only`): nothing is blocked, every would-be denial is logged with verdict `audit`. Use it to build a policy for an unknown workload, then switch to enforcing.
 - `--audit-log FILE`: egress events and the exit summary also go to a JSON-lines file
@@ -95,6 +116,7 @@ sudo ./bin/sbx run --allow 1.1.1.1:443 -- curl -sI https://8.8.8.8
 | `1.1.1.1:443` | one host, one port |
 | `10.0.0.0/8:5432` | a prefix, one port |
 | `api.example.com:443` | hostname (A and AAAA), resolved once at start |
+| `*.example.com:443` | **name rule**: any name below example.com, through the DNS proxy (same as `--allow-name`) |
 | `2001:db8::1` | one IPv6 host, any port |
 | `2001:db8::/32` | an IPv6 prefix, any port |
 | `[2001:db8::1]:443` | one IPv6 host, one port |
@@ -107,9 +129,12 @@ A policy file holds the same values, one per line:
 ```
 # allow.txt
 api.github.com:443
-10.0.0.0/8:5432      # internal postgres
+*.githubusercontent.com:443   # name rule, through the DNS proxy
+10.0.0.0/8:5432               # internal postgres
 [2606:4700::/32]:443
 ```
+
+`--allow-name` takes `NAME[:PORT]` or `*.DOMAIN[:PORT]`. A name in `--allow-name` is enforced by the DNS proxy; the same name in `--allow` is resolved once at start, as before.
 
 ```bash
 # Discover what a workload talks to, without breaking it:
@@ -126,17 +151,19 @@ internal/policy             rule parsing and kernel key encoding (portable, unit
 internal/firewall           load / attach / events / stats via cilium/ebpf
 internal/sandbox            cgroup v2, namespaces, tmpfs workspace, teardown
 internal/harden             in-sandbox init: mounts, capabilities, no_new_privs, seccomp
+internal/dnsproxy           filtering DNS proxy for name rules (portable, unit tested)
 cmd/sbx                     CLI
 scripts/e2e.sh              tests against the real kernel (run in CI)
 ```
 
 ## Testing
 
-- `make test`: unit tests for rule parsing (IPv4, IPv6, policy files), byte-order encoding, and the seccomp filter (a re-executed child installs it and checks that blocked syscalls fail).
-- `make e2e`: 33 real-kernel checks in CI, using a local dummy interface and a dual-stack HTTP server for most of them:
+- `make test`: unit tests for rule parsing (IPv4, IPv6, name rules, policy files), byte-order encoding, the seccomp filter (a re-executed child installs it and checks that blocked syscalls fail), and the DNS proxy against a fake resolver (allowed names forwarded and learned once per address and port, denied names answered NXDOMAIN without reaching upstream, wildcards, AAAA, audit mode, SERVFAIL on upstream or firewall failure, malformed and pointer-loop queries, UDP and TCP).
+- `make e2e`: 46 real-kernel checks in CI, using a local dummy interface, a dual-stack HTTP server and a small local resolver for most of them:
   - IPv4: allowed host reachable, other hosts blocked, port enforced, UDP enforced
   - IPv6: allow, deny, port enforced, prefix rules, IPv4-mapped destinations follow the IPv4 policy
   - policy files, audit mode, audit log and the denied summary
+  - name rules: an allowed name resolves through glibc and connects; other names get NXDOMAIN and never reach the upstream resolver; the address stays blocked until resolved and opens only on the rule's port; wildcards; AAAA; a raw query to 9.9.9.9 is captured and answered "from" 9.9.9.9; DNS over TCP; `--no-loopback`; denied lookups in the log and summary
   - hardening: fresh `/proc`, no_new_privs, seccomp, hostname, no leaked groups, user namespaces blocked, root cannot leave the cgroup or bypass the firewall, cannot mount, has no CAP_SYS_ADMIN; private `/dev/shm`; `--read-only`
   - TTL kill, background processes reaped with no leftover cgroups, memory limit triggers OOM, and `--unsafe-no-harden` still behaves like v0.1
 
@@ -145,7 +172,9 @@ scripts/e2e.sh              tests against the real kernel (run in CI)
 This is a lightweight sandbox, not a VM or a full container runtime. Be clear about what it does not do:
 
 - The filesystem is the host's (with a private tmpfs workspace and a non-root user). `--read-only` stops writes, but files the user can read on the host are still readable. Use a rootfs if you need to hide the host filesystem.
-- Hostname rules are resolved once at start. CDNs that rotate IPs may need a CIDR rule.
+- Hostname rules in `--allow` are resolved once at start; use `--allow-name` for names whose addresses change.
+- Addresses learned from name rules stay allowed until the sandbox ends (sandboxes are short-lived; DNS TTLs are not tracked). If an allowed name shares an IP with other sites (shared CDN or hosting IPs), those sites are reachable on that IP and port too.
+- Name rules need the workload to resolve through DNS on port 53. DNS-over-HTTPS or DNS-over-TLS to an allowed endpoint bypasses name filtering, but its answers are not learned, so the addresses stay blocked.
 - The seccomp filter blocks creating namespaces, so tools that need user namespaces (rootless containers, some browsers' own sandboxes) need `--no-seccomp`. The filter is built for amd64 and arm64; on other architectures the rest of the hardening still applies and seccomp is skipped with a warning.
 - `--audit-only` turns the firewall into a monitor. Do not use it for untrusted code you would not let reach the network.
 
@@ -155,7 +184,7 @@ This is a lightweight sandbox, not a VM or a full container runtime. Be clear ab
 - [x] IPv6 CIDR rules
 - [x] Audit (dry-run) mode and policy files
 - [ ] Optional overlay rootfs with pivot_root
-- [ ] DNS-aware policy: allow by name, learn IPs from DNS answers
+- [x] DNS-aware policy: allow by name, learn IPs from DNS answers
 - [ ] Prometheus metrics for long-running sandbox pools
 
 ## License

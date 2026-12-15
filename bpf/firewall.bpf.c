@@ -17,6 +17,14 @@
 // first, then port 0. IPv4-mapped IPv6 destinations (dual-stack sockets) are
 // checked against the IPv4 policy.
 //
+// Name-based policy: when the DNS proxy is on, every TCP/UDP connect or send
+// to port 53 is redirected to sbx's filtering DNS proxy on loopback, whatever
+// resolver the workload picked. The proxy only resolves allowed names and
+// adds their addresses to the allow tries before it answers. The original
+// destination is kept per socket, and cgroup/recvmsg4/6 rewrite the source
+// of the proxy's replies back to it, so resolvers that check where an answer
+// came from (glibc does) accept it.
+//
 // In audit mode nothing is blocked: decisions that would have been denials are
 // counted and reported with verdict "audit", which makes it easy to learn the
 // policy a workload needs.
@@ -79,6 +87,19 @@ struct settings {
 	__u32 log_allowed;
 	__u32 allow_loopback;
 	__u32 audit_only;
+	__u32 dns_redirect; // 1 = send port-53 traffic to the DNS proxy
+	__u32 dns_ip4;      // proxy address, network byte order (127.0.0.1)
+	__u32 dns_ip6[4];   // proxy IPv6 address (::1), all zero = no IPv6 proxy
+	__u16 dns_port;     // proxy port, network byte order
+	__u16 pad;
+};
+
+// The destination a redirected DNS socket originally asked for.
+struct dns_orig {
+	__u32 ip4;
+	__u32 ip6[4];
+	__u16 port;
+	__u16 family; // 4 or 6
 };
 
 struct {
@@ -86,7 +107,7 @@ struct {
 	__type(key, struct lpm_key);
 	__type(value, __u8);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
-	__uint(max_entries, 1024);
+	__uint(max_entries, 8192);
 } allow_v4 SEC(".maps");
 
 struct {
@@ -94,8 +115,15 @@ struct {
 	__type(key, struct lpm_key6);
 	__type(value, __u8);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
-	__uint(max_entries, 1024);
+	__uint(max_entries, 8192);
 } allow_v6 SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__type(key, __u64); // socket cookie
+	__type(value, struct dns_orig);
+	__uint(max_entries, 4096);
+} dns_orig_map SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -212,18 +240,43 @@ static __always_inline int verdict(int ok, struct settings *s, __u32 stat_ok, __
 	return ok || audit;
 }
 
+static __always_inline int is_dns(struct bpf_sock_addr *ctx, struct settings *s)
+{
+	return s && s->dns_redirect && (__u16)ctx->user_port == bpf_htons(53) &&
+	       (ctx->protocol == IPPROTO_UDP || ctx->protocol == IPPROTO_TCP);
+}
+
+static __always_inline void remember_dns(struct bpf_sock_addr *ctx, struct dns_orig *o)
+{
+	__u64 cookie = bpf_get_socket_cookie(ctx);
+
+	bpf_map_update_elem(&dns_orig_map, &cookie, o, BPF_ANY);
+}
+
 static __always_inline int decide_v4(struct bpf_sock_addr *ctx, __u8 hook)
 {
+	struct settings *s = get_settings();
 	__u32 daddr = ctx->user_ip4;
 	__u16 dport = (__u16)ctx->user_port;
-	int ok = allowed_v4(daddr, dport);
+	int ok;
 
-	return verdict(ok, get_settings(), STAT_CONN_ALLOWED, STAT_CONN_DENIED, hook, (__u8)ctx->protocol, 4,
-		       daddr, NULL, dport);
+	if (is_dns(ctx, s)) {
+		struct dns_orig o = {.ip4 = daddr, .port = dport, .family = 4};
+
+		remember_dns(ctx, &o);
+		ctx->user_ip4 = s->dns_ip4;
+		ctx->user_port = s->dns_port;
+		count(STAT_CONN_ALLOWED);
+		return 1;
+	}
+	ok = allowed_v4(daddr, dport);
+	return verdict(ok, s, STAT_CONN_ALLOWED, STAT_CONN_DENIED, hook, (__u8)ctx->protocol, 4, daddr, NULL,
+		       dport);
 }
 
 static __always_inline int decide_v6(struct bpf_sock_addr *ctx, __u8 hook)
 {
+	struct settings *s = get_settings();
 	__u32 daddr[4];
 	__u16 dport = (__u16)ctx->user_port;
 	int ok;
@@ -232,13 +285,39 @@ static __always_inline int decide_v6(struct bpf_sock_addr *ctx, __u8 hook)
 	daddr[1] = ctx->user_ip6[1];
 	daddr[2] = ctx->user_ip6[2];
 	daddr[3] = ctx->user_ip6[3];
+	if (is_dns(ctx, s)) {
+		int mapped = is_v4_mapped(daddr);
+
+		// A native IPv6 resolver needs the proxy's IPv6 listener; without
+		// one, the query falls through to the normal policy.
+		if (mapped || s->dns_ip6[0] | s->dns_ip6[1] | s->dns_ip6[2] | s->dns_ip6[3]) {
+			struct dns_orig o = {.port = dport, .family = 6};
+
+			o.ip6[0] = daddr[0];
+			o.ip6[1] = daddr[1];
+			o.ip6[2] = daddr[2];
+			o.ip6[3] = daddr[3];
+			remember_dns(ctx, &o);
+			if (mapped) {
+				ctx->user_ip6[3] = s->dns_ip4; // ::ffff:127.0.0.1
+			} else {
+				ctx->user_ip6[0] = s->dns_ip6[0];
+				ctx->user_ip6[1] = s->dns_ip6[1];
+				ctx->user_ip6[2] = s->dns_ip6[2];
+				ctx->user_ip6[3] = s->dns_ip6[3];
+			}
+			ctx->user_port = s->dns_port;
+			count(STAT_CONN_ALLOWED);
+			return 1;
+		}
+	}
 	if (is_v4_mapped(daddr))
 		ok = allowed_v4(daddr[3], dport);
 	else
 		ok = allowed_v6(daddr, dport);
 
-	return verdict(ok, get_settings(), STAT_CONN_ALLOWED, STAT_CONN_DENIED, hook, (__u8)ctx->protocol, 6,
-		       0, daddr, dport);
+	return verdict(ok, s, STAT_CONN_ALLOWED, STAT_CONN_DENIED, hook, (__u8)ctx->protocol, 6, 0, daddr,
+		       dport);
 }
 
 SEC("cgroup/connect4")
@@ -265,6 +344,60 @@ int sbx_sendmsg6(struct bpf_sock_addr *ctx)
 	return decide_v6(ctx, HOOK_SENDMSG6);
 }
 
+// Replies from the DNS proxy appear to come from the resolver the workload
+// asked. recvmsg hooks cannot drop anything; they always return 1.
+SEC("cgroup/recvmsg4")
+int sbx_recvmsg4(struct bpf_sock_addr *ctx)
+{
+	struct settings *s = get_settings();
+	struct dns_orig *o;
+	__u64 cookie;
+
+	if (!s || !s->dns_redirect || ctx->user_ip4 != s->dns_ip4 || (__u16)ctx->user_port != s->dns_port)
+		return 1;
+	cookie = bpf_get_socket_cookie(ctx);
+	o = bpf_map_lookup_elem(&dns_orig_map, &cookie);
+	if (o && o->family == 4) {
+		ctx->user_ip4 = o->ip4;
+		ctx->user_port = o->port;
+	}
+	return 1;
+}
+
+SEC("cgroup/recvmsg6")
+int sbx_recvmsg6(struct bpf_sock_addr *ctx)
+{
+	struct settings *s = get_settings();
+	struct dns_orig *o;
+	__u32 a[4];
+	__u64 cookie;
+
+	if (!s || !s->dns_redirect || (__u16)ctx->user_port != s->dns_port)
+		return 1;
+	a[0] = ctx->user_ip6[0];
+	a[1] = ctx->user_ip6[1];
+	a[2] = ctx->user_ip6[2];
+	a[3] = ctx->user_ip6[3];
+	if (!(is_v4_mapped(a) && a[3] == s->dns_ip4) &&
+	    !(a[0] == s->dns_ip6[0] && a[1] == s->dns_ip6[1] && a[2] == s->dns_ip6[2] && a[3] == s->dns_ip6[3]))
+		return 1;
+	cookie = bpf_get_socket_cookie(ctx);
+	o = bpf_map_lookup_elem(&dns_orig_map, &cookie);
+	if (o && o->family == 6) {
+		ctx->user_ip6[0] = o->ip6[0];
+		ctx->user_ip6[1] = o->ip6[1];
+		ctx->user_ip6[2] = o->ip6[2];
+		ctx->user_ip6[3] = o->ip6[3];
+		ctx->user_port = o->port;
+	}
+	return 1;
+}
+
+static __always_inline int is_dns_proxy4(struct settings *s, __u32 daddr, __u16 dport)
+{
+	return s && s->dns_redirect && daddr == s->dns_ip4 && dport == s->dns_port;
+}
+
 static __always_inline int egress_v6(struct __sk_buff *skb, struct settings *s)
 {
 	struct ipv6hdr ip6h;
@@ -283,6 +416,10 @@ static __always_inline int egress_v6(struct __sk_buff *skb, struct settings *s)
 			goto drop;
 		dport = ports[1];
 		ok = is_v4_mapped(dst) ? allowed_v4(dst[3], dport) : allowed_v6(dst, dport);
+		// Traffic to the DNS proxy, even with --no-loopback.
+		if (!ok && s && s->dns_redirect && dport == s->dns_port && dst[0] == s->dns_ip6[0] &&
+		    dst[1] == s->dns_ip6[1] && dst[2] == s->dns_ip6[2] && dst[3] == s->dns_ip6[3])
+			ok = 1;
 	} else if (ip6h.nexthdr == IPPROTO_ICMPV6) {
 		ok = s && s->allow_icmp && allowed_v6(dst, 0);
 	} else {
@@ -330,7 +467,7 @@ int sbx_egress(struct __sk_buff *skb)
 		if (bpf_skb_load_bytes(skb, off, ports, sizeof(ports)) < 0)
 			goto drop;
 		dport = ports[1];
-		ok = allowed_v4(iph.daddr, dport);
+		ok = allowed_v4(iph.daddr, dport) || is_dns_proxy4(s, iph.daddr, dport);
 	} else if (iph.protocol == IPPROTO_ICMP) {
 		ok = s && s->allow_icmp && allowed_v4(iph.daddr, 0);
 	}

@@ -45,6 +45,8 @@ type Config struct {
 	ReadOnly bool
 	// Seccomp enables the seccomp filter (needs Harden).
 	Seccomp bool
+	// Mask hides these host files inside the sandbox (needs Harden).
+	Mask []string
 }
 
 // Sandbox is a created but not necessarily running sandbox.
@@ -191,6 +193,7 @@ func (s *Sandbox) Command() (*exec.Cmd, error) {
 			ReadOnly: s.cfg.ReadOnly,
 			KeepCaps: keep,
 			Seccomp:  s.cfg.Seccomp,
+			Mask:     s.cfg.Mask,
 		}.Env()
 		if err != nil {
 			return nil, err

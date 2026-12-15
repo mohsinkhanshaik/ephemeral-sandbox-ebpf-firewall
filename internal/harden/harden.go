@@ -51,6 +51,18 @@ type Config struct {
 	// matter for a root workload; a non-root workload ends up with none.
 	KeepCaps []int `json:"keep_caps"`
 	Seccomp  bool  `json:"seccomp"`
+	// Mask lists host files to hide (bind-mount /dev/null over), if present.
+	Mask []string `json:"mask,omitempty"`
+}
+
+// ResolverSockets are local resolver sockets that would let a workload
+// resolve names without DNS packets (systemd-resolved's varlink API used by
+// nss-resolve, and nscd). They are masked when names are enforced by the DNS
+// proxy, so lookups fall back to plain DNS.
+var ResolverSockets = []string{
+	"/run/systemd/resolve/io.systemd.Resolve",
+	"/run/nscd/socket",
+	"/var/run/nscd/socket",
 }
 
 // DefaultRootCaps is what a root workload keeps: enough for package managers
@@ -139,6 +151,15 @@ func setupMounts(cfg Config) error {
 	}
 	if err := setReadOnly("/sys", true); err != nil {
 		return fmt.Errorf("read-only /sys: %w", err)
+	}
+	for _, p := range cfg.Mask {
+		fi, err := os.Lstat(p)
+		if err != nil || fi.IsDir() {
+			continue
+		}
+		if err := unix.Mount("/dev/null", p, "", unix.MS_BIND, ""); err != nil {
+			return fmt.Errorf("mask %s: %w", p, err)
+		}
 	}
 
 	if err := unix.Mount("proc", "/proc", "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {
