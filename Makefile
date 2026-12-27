@@ -13,7 +13,7 @@ deps:
 generate:
 	cd internal/firewall && go run github.com/cilium/ebpf/cmd/bpf2go \
 		-go-package firewall -target bpfel -tags linux -no-strip \
-		-type event -type lpm_key -type lpm_key6 -type settings \
+		-type event -type lpm_key -type lpm_key6 -type settings -type dev_key \
 		firewall ../../bpf/firewall.bpf.c -- $(BPF_CFLAGS)
 
 build:
@@ -28,6 +28,7 @@ vet:
 # End-to-end tests against the real kernel. Needs root.
 e2e: build
 	sudo BIN=./bin/sbx ./scripts/e2e.sh
+	sudo BIN=./bin/sbx ./scripts/e2e-containment.sh
 
 clean:
 	rm -rf bin internal/firewall/firewall_bpfel.go internal/firewall/firewall_bpfel.o

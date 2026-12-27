@@ -27,6 +27,8 @@ type Query struct {
 	Verdict string       `json:"verdict"` // allow, deny or audit
 	Rcode   int          `json:"rcode"`
 	Answers []netip.Addr `json:"answers,omitempty"`
+	// Refused are answers the firewall was not opened for (see Config).
+	Refused []netip.Addr `json:"refused,omitempty"`
 	Err     string       `json:"err,omitempty"`
 }
 
@@ -37,6 +39,12 @@ type Config struct {
 	// Learn opens the firewall for addr on port (0 = any). It runs before
 	// the answer is returned, so the workload's connect sees the rule.
 	Learn func(addr netip.Addr, port uint16) error
+	// BlockPrivate also refuses to open the firewall for private addresses.
+	// Loopback, link-local, multicast and cloud metadata addresses are always
+	// refused: whoever controls an allowed name controls its answers, and
+	// must not be able to point it at the host or its credentials. An IP rule
+	// can still allow such an address.
+	BlockPrivate bool
 	// OnQuery is called for every query, after it is answered.
 	OnQuery func(Query)
 	// AuditOnly forwards every name; unmatched ones are reported as "audit".
@@ -53,7 +61,11 @@ type Proxy struct {
 	tcp   []net.Listener
 	has6  bool
 	wg    sync.WaitGroup
-	slots chan struct{}
+	slots chan struct{} // UDP queries being answered
+	conns chan struct{} // TCP connections open
+
+	ctx    context.Context // ends when the proxy is closed
+	cancel context.CancelFunc
 
 	mu      sync.Mutex
 	learned map[learnKey]bool
@@ -72,7 +84,8 @@ func Listen(cfg Config) (*Proxy, error) {
 	if cfg.Timeout == 0 {
 		cfg.Timeout = 3 * time.Second
 	}
-	p := &Proxy{cfg: cfg, learned: map[learnKey]bool{}, slots: make(chan struct{}, 128)}
+	p := &Proxy{cfg: cfg, learned: map[learnKey]bool{}, slots: make(chan struct{}, 128), conns: make(chan struct{}, 64)}
+	p.ctx, p.cancel = context.WithCancel(context.Background())
 	var lastErr error
 	for attempt := 0; attempt < 20; attempt++ {
 		u, err := net.ListenPacket("udp4", "127.0.0.1:0")
@@ -122,8 +135,10 @@ func (p *Proxy) Serve() {
 	}
 }
 
-// Close stops the listeners and waits for in-flight queries.
+// Close stops the listeners, abandons queries that still wait for an
+// upstream, and returns when nothing is running any more.
 func (p *Proxy) Close() error {
+	p.cancel()
 	var errs []error
 	for _, u := range p.udp {
 		errs = append(errs, u.Close())
@@ -150,7 +165,7 @@ func (p *Proxy) serveUDP(conn net.PacketConn) {
 		p.wg.Add(1)
 		go func(msg []byte) {
 			defer func() { <-p.slots; p.wg.Done() }()
-			if out := p.Handle(context.Background(), msg, "udp"); out != nil {
+			if out := p.Handle(p.ctx, msg, "udp"); out != nil {
 				_, _ = conn.WriteTo(out, from)
 			}
 		}(buf[:n])
@@ -167,17 +182,25 @@ func (p *Proxy) serveTCP(l net.Listener) {
 			}
 			continue
 		}
+		// The proxy runs outside the sandbox's limits, so it needs its own.
+		select {
+		case p.conns <- struct{}{}:
+		default:
+			c.Close()
+			continue
+		}
 		p.wg.Add(1)
 		go func() {
-			defer p.wg.Done()
+			defer func() { <-p.conns; p.wg.Done() }()
 			defer c.Close()
+			defer context.AfterFunc(p.ctx, func() { c.Close() })()
 			for {
 				_ = c.SetDeadline(time.Now().Add(10 * time.Second))
 				msg, err := readTCP(c)
 				if err != nil {
 					return
 				}
-				out := p.Handle(context.Background(), msg, "tcp")
+				out := p.Handle(p.ctx, msg, "tcp")
 				if out == nil || writeTCP(c, out) != nil {
 					return
 				}
@@ -230,6 +253,10 @@ func (p *Proxy) Handle(ctx context.Context, msg []byte, proto string) []byte {
 		return nil
 	}
 	_, q, err := parseQuery(msg)
+	if errors.Is(err, errOpcode) {
+		p.report(Query{Proto: proto, Verdict: "deny", Rcode: rcodeNotImp, Err: err.Error()})
+		return reply(msg, question{}, rcodeNotImp)
+	}
 	if err != nil {
 		p.report(Query{Proto: proto, Verdict: "deny", Rcode: rcodeFormErr, Err: "malformed query"})
 		return reply(msg, question{}, rcodeFormErr)
@@ -251,15 +278,19 @@ func (p *Proxy) Handle(ctx context.Context, msg []byte, proto string) []byte {
 		p.report(qr)
 		return reply(msg, q, rcodeServFail)
 	}
-	addrs, rcode, err := answerAddrs(resp)
+	addrs, rcode, err := answersTo(resp, q)
 	qr.Rcode, qr.Answers = rcode, addrs
 	if err != nil {
-		qr.Rcode, qr.Err = rcodeServFail, "malformed upstream answer"
+		qr.Rcode, qr.Err = rcodeServFail, "upstream: "+err.Error()
 		p.report(qr)
 		return reply(msg, q, rcodeServFail)
 	}
 	if ports != nil {
 		for _, a := range addrs {
+			if p.refused(a) {
+				qr.Refused = append(qr.Refused, a)
+				continue
+			}
 			for _, port := range ports {
 				if err := p.learn(a, port); err != nil {
 					qr.Rcode, qr.Err = rcodeServFail, "open firewall: "+err.Error()
@@ -271,6 +302,23 @@ func (p *Proxy) Handle(ctx context.Context, msg []byte, proto string) []byte {
 	}
 	p.report(qr)
 	return resp
+}
+
+// metadata services outside the link-local range.
+var metadataAddrs = map[netip.Addr]bool{
+	netip.MustParseAddr("fd00:ec2::254"):   true, // AWS
+	netip.MustParseAddr("100.100.100.200"): true, // Alibaba Cloud
+	netip.MustParseAddr("168.63.129.16"):   true, // Azure
+}
+
+var cgnat = netip.MustParsePrefix("100.64.0.0/10")
+
+func (p *Proxy) refused(a netip.Addr) bool {
+	if a.IsLoopback() || a.IsUnspecified() || a.IsMulticast() || a.IsLinkLocalUnicast() || metadataAddrs[a] ||
+		(a.Is4() && a.As4()[0] == 0) || a == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+		return true
+	}
+	return p.cfg.BlockPrivate && (a.IsPrivate() || cgnat.Contains(a))
 }
 
 func (p *Proxy) learn(a netip.Addr, port uint16) error {
@@ -325,6 +373,7 @@ func (p *Proxy) forwardUDP(ctx context.Context, up netip.AddrPort, msg []byte) (
 		return nil, err
 	}
 	defer c.Close()
+	defer context.AfterFunc(ctx, func() { c.Close() })()
 	_ = c.SetDeadline(time.Now().Add(p.cfg.Timeout))
 	if _, err := c.Write(msg); err != nil {
 		return nil, err
@@ -349,6 +398,7 @@ func (p *Proxy) forwardTCP(ctx context.Context, up netip.AddrPort, msg []byte) (
 		return nil, err
 	}
 	defer c.Close()
+	defer context.AfterFunc(ctx, func() { c.Close() })()
 	_ = c.SetDeadline(time.Now().Add(p.cfg.Timeout))
 	if err := writeTCP(c, msg); err != nil {
 		return nil, err

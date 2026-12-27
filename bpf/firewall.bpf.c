@@ -25,6 +25,10 @@
 // of the proxy's replies back to it, so resolvers that check where an answer
 // came from (glibc does) accept it.
 //
+// Devices: a third hook, cgroup/dev, limits which device nodes the sandbox can
+// open. Without it a root workload could read or write the host's disks
+// through /dev, whatever the mounts and the firewall say.
+//
 // In audit mode nothing is blocked: decisions that would have been denials are
 // counted and reported with verdict "audit", which makes it easy to learn the
 // policy a workload needs.
@@ -52,6 +56,7 @@ enum hook {
 	HOOK_CONNECT6 = 3,
 	HOOK_SENDMSG6 = 4,
 	HOOK_EGRESS = 5,
+	HOOK_DEVICE = 6,
 };
 
 // LPM trie key. prefixlen counts bits of the data that follows it:
@@ -91,7 +96,7 @@ struct settings {
 	__u32 dns_ip4;      // proxy address, network byte order (127.0.0.1)
 	__u32 dns_ip6[4];   // proxy IPv6 address (::1), all zero = no IPv6 proxy
 	__u16 dns_port;     // proxy port, network byte order
-	__u16 pad;
+	__u16 guard_local_dns; // 1 = port 53 on loopback needs a rule of its own
 };
 
 // The destination a redirected DNS socket originally asked for.
@@ -124,6 +129,22 @@ struct {
 	__type(value, struct dns_orig);
 	__uint(max_entries, 4096);
 } dns_orig_map SEC(".maps");
+
+struct dev_key {
+	__u32 type;  // BPF_DEVCG_DEV_BLOCK or BPF_DEVCG_DEV_CHAR
+	__u32 major;
+	__u32 minor; // ANY_MINOR = all
+};
+
+#define ANY_MINOR 0xffffffff
+
+// Device nodes the sandbox may open; the value is a mask of BPF_DEVCG_ACC_*.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, struct dev_key);
+	__type(value, __u32);
+	__uint(max_entries, 1024);
+} allow_dev SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -160,7 +181,15 @@ static __always_inline void count(__u32 idx)
 		(*c)++; // per-CPU slot, no atomics needed
 }
 
-static __always_inline int allowed_v4(__u32 daddr, __u16 dport)
+// The host's own resolver usually listens on loopback (systemd-resolved on
+// 127.0.0.53). "Loopback is allowed" must not mean "DNS is allowed": a lookup
+// carries data out in the name. So port 53 there needs a rule for port 53.
+static __always_inline int guard_dns(struct settings *s, __u16 dport)
+{
+	return s && s->guard_local_dns && dport == bpf_htons(53);
+}
+
+static __always_inline int allowed_v4(struct settings *s, __u32 daddr, __u16 dport)
 {
 	struct lpm_key k = {
 		.prefixlen = 64,
@@ -171,11 +200,13 @@ static __always_inline int allowed_v4(__u32 daddr, __u16 dport)
 
 	if (bpf_map_lookup_elem(&allow_v4, &k))
 		return 1;
+	if (guard_dns(s, dport) && (daddr & bpf_htonl(0xff000000)) == bpf_htonl(0x7f000000))
+		return 0;
 	k.port = 0;
 	return bpf_map_lookup_elem(&allow_v4, &k) != NULL;
 }
 
-static __always_inline int allowed_v6(const __u32 addr[4], __u16 dport)
+static __always_inline int allowed_v6(struct settings *s, const __u32 addr[4], __u16 dport)
 {
 	struct lpm_key6 k = {
 		.prefixlen = 32 + 128,
@@ -189,6 +220,8 @@ static __always_inline int allowed_v6(const __u32 addr[4], __u16 dport)
 	k.addr[3] = addr[3];
 	if (bpf_map_lookup_elem(&allow_v6, &k))
 		return 1;
+	if (guard_dns(s, dport) && addr[0] == 0 && addr[1] == 0 && addr[2] == 0 && addr[3] == bpf_htonl(1))
+		return 0;
 	k.port = 0;
 	return bpf_map_lookup_elem(&allow_v6, &k) != NULL;
 }
@@ -269,7 +302,7 @@ static __always_inline int decide_v4(struct bpf_sock_addr *ctx, __u8 hook)
 		count(STAT_CONN_ALLOWED);
 		return 1;
 	}
-	ok = allowed_v4(daddr, dport);
+	ok = allowed_v4(s, daddr, dport);
 	return verdict(ok, s, STAT_CONN_ALLOWED, STAT_CONN_DENIED, hook, (__u8)ctx->protocol, 4, daddr, NULL,
 		       dport);
 }
@@ -312,9 +345,9 @@ static __always_inline int decide_v6(struct bpf_sock_addr *ctx, __u8 hook)
 		}
 	}
 	if (is_v4_mapped(daddr))
-		ok = allowed_v4(daddr[3], dport);
+		ok = allowed_v4(s, daddr[3], dport);
 	else
-		ok = allowed_v6(daddr, dport);
+		ok = allowed_v6(s, daddr, dport);
 
 	return verdict(ok, s, STAT_CONN_ALLOWED, STAT_CONN_DENIED, hook, (__u8)ctx->protocol, 6, 0, daddr,
 		       dport);
@@ -415,17 +448,17 @@ static __always_inline int egress_v6(struct __sk_buff *skb, struct settings *s)
 		if (bpf_skb_load_bytes(skb, sizeof(ip6h), ports, sizeof(ports)) < 0)
 			goto drop;
 		dport = ports[1];
-		ok = is_v4_mapped(dst) ? allowed_v4(dst[3], dport) : allowed_v6(dst, dport);
+		ok = is_v4_mapped(dst) ? allowed_v4(s, dst[3], dport) : allowed_v6(s, dst, dport);
 		// Traffic to the DNS proxy, even with --no-loopback.
 		if (!ok && s && s->dns_redirect && dport == s->dns_port && dst[0] == s->dns_ip6[0] &&
 		    dst[1] == s->dns_ip6[1] && dst[2] == s->dns_ip6[2] && dst[3] == s->dns_ip6[3])
 			ok = 1;
 	} else if (ip6h.nexthdr == IPPROTO_ICMPV6) {
-		ok = s && s->allow_icmp && allowed_v6(dst, 0);
+		ok = s && s->allow_icmp && allowed_v6(s, dst, 0);
 	} else {
 		// Extension headers or other protocols: we do not walk the header
 		// chain, so only pass if the host is allowed on every port.
-		ok = allowed_v6(dst, 0);
+		ok = allowed_v6(s, dst, 0);
 	}
 	if (ok)
 		return 1;
@@ -457,7 +490,7 @@ int sbx_egress(struct __sk_buff *skb)
 	if (iph.frag_off & bpf_htons(0x1FFF)) {
 		// Non-first fragment: no L4 header. Only pass if the host is
 		// allowed on every port.
-		ok = allowed_v4(iph.daddr, 0);
+		ok = allowed_v4(s, iph.daddr, 0);
 	} else if (iph.protocol == IPPROTO_TCP || iph.protocol == IPPROTO_UDP) {
 		__u32 off = (__u32)iph.ihl * 4;
 		__u16 ports[2];
@@ -467,9 +500,9 @@ int sbx_egress(struct __sk_buff *skb)
 		if (bpf_skb_load_bytes(skb, off, ports, sizeof(ports)) < 0)
 			goto drop;
 		dport = ports[1];
-		ok = allowed_v4(iph.daddr, dport) || is_dns_proxy4(s, iph.daddr, dport);
+		ok = allowed_v4(s, iph.daddr, dport) || is_dns_proxy4(s, iph.daddr, dport);
 	} else if (iph.protocol == IPPROTO_ICMP) {
-		ok = s && s->allow_icmp && allowed_v4(iph.daddr, 0);
+		ok = s && s->allow_icmp && allowed_v4(s, iph.daddr, 0);
 	}
 
 	if (ok)
@@ -483,6 +516,41 @@ int sbx_egress(struct __sk_buff *skb)
 drop:
 	count(STAT_PKT_DROPPED);
 	return s && s->audit_only;
+}
+
+SEC("cgroup/dev")
+int sbx_device(struct bpf_cgroup_dev_ctx *ctx)
+{
+	__u32 access = ctx->access_type >> 16;
+	struct dev_key k = {
+		.type = ctx->access_type & 0xffff,
+		.major = ctx->major,
+		.minor = ctx->minor,
+	};
+	struct event *e;
+	__u32 *mask;
+
+	mask = bpf_map_lookup_elem(&allow_dev, &k);
+	if (mask && (*mask & access) == access)
+		return 1;
+	k.minor = ANY_MINOR;
+	mask = bpf_map_lookup_elem(&allow_dev, &k);
+	if (mask && (*mask & access) == access)
+		return 1;
+
+	e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+	if (e) {
+		__builtin_memset(e, 0, sizeof(*e));
+		e->ts_ns = bpf_ktime_get_ns();
+		e->hook = HOOK_DEVICE;
+		e->verdict = VERDICT_DENY;
+		e->proto = ctx->access_type & 0xffff;
+		e->daddr6[0] = ctx->major;
+		e->daddr6[1] = ctx->minor;
+		e->daddr6[2] = access;
+		bpf_ringbuf_submit(e, 0);
+	}
+	return 0;
 }
 
 char _license[] SEC("license") = "Dual MIT/GPL";

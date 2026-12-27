@@ -54,6 +54,20 @@ func seccompChild() int {
 	_, _, e = unix.Syscall(unix.SYS_IO_URING_SETUP, 1, 0, 0)
 	check("io_uring_setup", e, unix.ENOSYS)
 
+	for _, f := range []int{unix.AF_PACKET, unix.AF_VSOCK, unix.AF_ALG, unix.AF_XDP, unix.AF_BLUETOOTH} {
+		_, err := unix.Socket(f, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 0)
+		check(fmt.Sprintf("socket family %d", f), err, unix.EAFNOSUPPORT)
+	}
+	_, err = unix.Socket(unix.AF_INET, unix.SOCK_PACKET|unix.SOCK_NONBLOCK, 0)
+	check("SOCK_PACKET", err, unix.EAFNOSUPPORT)
+	for _, f := range []int{unix.AF_UNIX, unix.AF_INET, unix.AF_NETLINK} {
+		fd, err := unix.Socket(f, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+		check(fmt.Sprintf("socket family %d", f), err, nil)
+		unix.Close(fd)
+	}
+	check("TIOCSTI", unix.IoctlSetPointerInt(0, unix.TIOCSTI, 'x'), unix.EPERM)
+	check("TIOCLINUX", unix.IoctlSetPointerInt(0, unix.TIOCLINUX, 0), unix.EPERM)
+
 	// Ordinary process creation and exec keep working...
 	if err := exec.Command("true").Run(); err != nil {
 		fmt.Println("FAIL fork+exec true:", err)
@@ -154,5 +168,29 @@ func TestMainRejectsMissingConfig(t *testing.T) {
 	t.Setenv(EnvConfig, "{bad")
 	if err := Main([]string{"true"}); err == nil || !strings.Contains(err.Error(), "decode") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestCloseOnExecFrom(t *testing.T) {
+	// Leave the test binary's own descriptors alone: look only at a high one.
+	var p [2]int
+	if err := unix.Pipe(p[:]); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(p[0])
+	defer unix.Close(p[1])
+	const high = 500
+	if err := unix.Dup2(p[0], high); err != nil {
+		t.Skip(err)
+	}
+	defer unix.Close(high)
+	if err := closeOnExecFrom(high); err != nil {
+		t.Fatal(err)
+	}
+	if fl, err := unix.FcntlInt(high, unix.F_GETFD, 0); err != nil || fl&unix.FD_CLOEXEC == 0 {
+		t.Fatalf("flags %x, %v", fl, err)
+	}
+	if fl, _ := unix.FcntlInt(uintptr(p[0]), unix.F_GETFD, 0); fl&unix.FD_CLOEXEC != 0 {
+		t.Fatal("a descriptor below the limit was changed")
 	}
 }

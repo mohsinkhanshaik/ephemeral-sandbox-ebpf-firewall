@@ -8,16 +8,20 @@ import (
 func TestReadNameCompressionAndLimits(t *testing.T) {
 	q := query(1, "www.Example.COM", typeA)
 	r := answer(q, netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::2"))
-	addrs, rc, err := answerAddrs(r)
+	_, asked, err := parseQuery(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addrs, rc, err := answersTo(r, asked)
 	if err != nil || rc != 0 || len(addrs) != 2 || addrs[0].String() != "192.0.2.1" || addrs[1].String() != "2001:db8::2" {
-		t.Fatalf("answerAddrs = %v %d %v", addrs, rc, err)
+		t.Fatalf("answersTo = %v %d %v", addrs, rc, err)
 	}
 	_, qq, err := parseQuery(q)
 	if err != nil || qq.name != "www.example.com" || qq.qtype != typeA {
 		t.Fatalf("parseQuery = %+v %v", qq, err)
 	}
 	// Truncated answers are rejected, not read past the end.
-	if _, _, err := answerAddrs(r[:len(r)-3]); err == nil {
+	if _, _, err := answersTo(r[:len(r)-3], asked); err == nil {
 		t.Error("truncated answer accepted")
 	}
 	// Queries only: a response is not a query.

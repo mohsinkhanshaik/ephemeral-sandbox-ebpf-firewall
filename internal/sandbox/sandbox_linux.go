@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -45,6 +46,9 @@ type Config struct {
 	ReadOnly bool
 	// Seccomp enables the seccomp filter (needs Harden).
 	Seccomp bool
+	// PrivateRun replaces /run, with the host's control sockets, by an empty
+	// directory (needs Harden).
+	PrivateRun bool
 	// Mask hides these host files inside the sandbox (needs Harden).
 	Mask []string
 }
@@ -56,6 +60,7 @@ type Sandbox struct {
 	Workdir    string
 	cgDir      *os.File
 	mounted    bool
+	state      *os.File
 }
 
 // Usage is resource usage reported by the cgroup.
@@ -106,6 +111,10 @@ func New(cfg Config) (*Sandbox, error) {
 		if err := os.Chown(dir, cfg.UID, cfg.GID); err != nil {
 			return s, fmt.Errorf("chown workspace: %w", err)
 		}
+	}
+
+	if err := s.saveState(); err != nil {
+		return s, err
 	}
 
 	f, err := os.Open(s.CgroupPath)
@@ -184,6 +193,10 @@ func (s *Sandbox) Command() (*exec.Cmd, error) {
 		keep := harden.DefaultRootCaps
 		if s.cfg.UID >= 0 {
 			keep = nil // a non-root workload keeps no capabilities at all
+		} else if !s.cfg.Seccomp {
+			// Packet sockets bypass the firewall, and only seccomp tells them
+			// apart from the raw IP sockets that ping uses.
+			keep = slices.DeleteFunc(slices.Clone(keep), func(c int) bool { return c == unix.CAP_NET_RAW })
 		}
 		env, err := harden.Config{
 			Hostname: "sbx-" + s.cfg.ID,
@@ -194,6 +207,8 @@ func (s *Sandbox) Command() (*exec.Cmd, error) {
 			KeepCaps: keep,
 			Seccomp:  s.cfg.Seccomp,
 			Mask:     s.cfg.Mask,
+
+			PrivateRun: s.cfg.PrivateRun,
 		}.Env()
 		if err != nil {
 			return nil, err
@@ -294,5 +309,6 @@ func (s *Sandbox) Cleanup() error {
 	if s.Workdir != "" {
 		errs = append(errs, os.RemoveAll(s.Workdir))
 	}
+	errs = append(errs, s.removeState())
 	return errors.Join(errs...)
 }

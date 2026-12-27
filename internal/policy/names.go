@@ -43,15 +43,31 @@ func CanonicalName(name string) string {
 	return strings.TrimSuffix(strings.ToLower(name), ".")
 }
 
-// IsNamePattern reports whether an --allow value is a wildcard name rule
-// ("*.example.com:443"), which only the DNS proxy can enforce.
+// IsNamePattern reports whether an --allow value is a name rule, which only
+// the DNS proxy can enforce: a wildcard ("*.example.com:443") or an exact name
+// marked as one ("name:api.example.com:443").
 func IsNamePattern(s string) bool {
-	return strings.HasPrefix(strings.TrimSpace(s), "*.")
+	s = strings.TrimSpace(s)
+	_, marked := cutNamePrefix(s)
+	return marked || strings.HasPrefix(s, "*.")
+}
+
+// cutNamePrefix removes "name:". "name:443" is not marked: that is a host
+// called "name".
+func cutNamePrefix(s string) (string, bool) {
+	rest, ok := strings.CutPrefix(s, "name:")
+	if !ok {
+		return s, false
+	}
+	if _, err := parsePort(rest); err == nil {
+		return s, false
+	}
+	return rest, true
 }
 
 // ParseName parses "NAME[:PORT]" or "*.SUFFIX[:PORT]"; ":*" means any port.
 func ParseName(s string) (NameRule, error) {
-	s = strings.TrimSpace(s)
+	s, _ = cutNamePrefix(strings.TrimSpace(s))
 	host, port, err := splitPort(s)
 	if err != nil {
 		return NameRule{}, fmt.Errorf("name rule %q: %w", s, err)
@@ -91,7 +107,8 @@ func validName(n string) error {
 }
 
 // ParsePolicy reads a policy file like ParseReader, but also accepts
-// wildcard name rules ("*.example.com:443"), which it returns separately.
+// name rules ("*.example.com:443", "name:api.example.com:443"), which it
+// returns separately.
 func ParsePolicy(r io.Reader, name string, resolve Resolver) ([]Rule, []NameRule, error) {
 	var rules []Rule
 	var names []NameRule

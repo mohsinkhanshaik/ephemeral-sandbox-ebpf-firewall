@@ -12,6 +12,8 @@ func TestParseName(t *testing.T) {
 		"*.githubusercontent.com:443": {"*.githubusercontent.com", 443},
 		"*.example.com:*":             {"*.example.com", 0},
 		"_dmarc.example.com":          {"_dmarc.example.com", 0},
+		"name:api.github.com:443":     {"api.github.com", 443},
+		"name:443":                    {"name", 443},
 	} {
 		got, err := ParseName(in)
 		if err != nil || got != want {
@@ -64,4 +66,44 @@ func TestParsePolicyMixed(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "p:1") || !strings.Contains(err.Error(), "p:2") {
 		t.Fatalf("want both bad lines reported, got %v", err)
 	}
+}
+
+func TestIsNamePattern(t *testing.T) {
+	for in, want := range map[string]bool{
+		"*.example.com:443": true, "name:api.example.com:443": true, "name:api.example.com": true,
+		"api.example.com:443": false, "name:443": false, "name:*": false, "1.1.1.1:443": false, "2001:db8::1": false,
+	} {
+		if got := IsNamePattern(in); got != want {
+			t.Errorf("IsNamePattern(%q) = %v", in, got)
+		}
+	}
+}
+
+func FuzzPolicy(f *testing.F) {
+	for _, s := range []string{"1.1.1.1:443", "[2001:db8::/32]:443", "*.a.com:*", "name:x.y:1", "::ffff:1.2.3.4/100"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		if n, err := ParseName(s); err == nil {
+			// What we print can be read back.
+			if back, err := ParseName(n.String()); err != nil || back != n {
+				t.Fatalf("%q -> %v -> %v, %v", s, n, back, err)
+			}
+		}
+		rules, err := Parse(s, nil)
+		if err != nil {
+			return
+		}
+		for _, r := range rules {
+			back, err := Parse(r.String(), nil)
+			if err != nil || len(back) != 1 || back[0] != r {
+				t.Fatalf("%q -> %v -> %v, %v", s, r, back, err)
+			}
+			if r.Is6() {
+				r.Key6()
+			} else {
+				r.Key()
+			}
+		}
+	})
 }

@@ -3,6 +3,7 @@ package dnsproxy
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -13,18 +14,23 @@ import (
 // forwards allowed queries and their answers byte for byte.
 
 const (
-	typeA    = 1
-	typeAAAA = 28
+	typeA     = 1
+	typeCNAME = 5
+	typeAAAA  = 28
 
 	rcodeFormErr  = 1
 	rcodeServFail = 2
 	rcodeNXDomain = 3
+	rcodeNotImp   = 4
 
 	headerLen = 12
 	maxPtrs   = 32 // compression pointers followed per name
 )
 
-var errMalformed = errors.New("malformed DNS message")
+var (
+	errMalformed = errors.New("malformed DNS message")
+	errOpcode    = errors.New("not a standard query")
+)
 
 type question struct {
 	name  string // lower case, no trailing dot ("." for the root)
@@ -40,6 +46,11 @@ func parseQuery(msg []byte) (id uint16, q question, err error) {
 	id = binary.BigEndian.Uint16(msg)
 	if msg[2]&0x80 != 0 { // QR set: a response, not a query
 		return id, q, errMalformed
+	}
+	// UPDATE and NOTIFY look like a query for a zone the policy may allow, but
+	// would act on it with the host's address.
+	if msg[2]&0x78 != 0 {
+		return id, q, errOpcode
 	}
 	if binary.BigEndian.Uint16(msg[4:]) != 1 { // QDCOUNT
 		return id, q, errMalformed
@@ -93,49 +104,120 @@ func readName(msg []byte, off int) (string, int, error) {
 			if total > 255 {
 				return "", 0, errMalformed
 			}
-			labels = append(labels, string(msg[off+1:off+1+n]))
+			labels = append(labels, label(msg[off+1:off+1+n]))
 			off += 1 + n
 		}
 	}
 }
 
-// answerAddrs returns the A and AAAA addresses in a response's answer
-// section, and its RCODE.
-func answerAddrs(msg []byte) (addrs []netip.Addr, rcode int, err error) {
+// label returns a label in presentation format. A label may hold any byte,
+// dots included: unescaped, the single label "x.example" followed by "com"
+// would pass for a name below example.com.
+func label(b []byte) string {
+	plain := true
+	for _, c := range b {
+		if c <= ' ' || c >= 0x7F || c == '.' || c == '\\' {
+			plain = false
+			break
+		}
+	}
+	if plain {
+		return string(b)
+	}
+	var s strings.Builder
+	for _, c := range b {
+		if c <= ' ' || c >= 0x7F || c == '.' || c == '\\' {
+			fmt.Fprintf(&s, "\\%03d", c)
+		} else {
+			s.WriteByte(c)
+		}
+	}
+	return s.String()
+}
+
+// record is an A, AAAA or CNAME record.
+type record struct {
+	owner string
+	addr  netip.Addr // A and AAAA
+	cname string     // CNAME
+}
+
+// answersTo returns the addresses that a response gives for q: those of the
+// name itself and of the aliases it points to. Records for other names are
+// ignored, so an answer cannot open the firewall for something that was not
+// asked.
+func answersTo(msg []byte, q question) (addrs []netip.Addr, rcode int, err error) {
+	recs, asked, rcode, err := parseResponse(msg)
+	if err != nil {
+		return nil, rcode, err
+	}
+	if len(asked) == 0 {
+		return nil, rcode, nil // some servers leave it out of errors
+	}
+	if len(asked) != 1 || asked[0].name != q.name || asked[0].qtype != q.qtype {
+		return nil, rcode, errors.New("the answer is for another question")
+	}
+	names := map[string]bool{q.name: true}
+	for grown := true; grown; { // aliases may come in any order
+		grown = false
+		for _, r := range recs {
+			if r.cname != "" && names[r.owner] && !names[r.cname] {
+				names[r.cname], grown = true, true
+			}
+		}
+	}
+	for _, r := range recs {
+		if r.addr.IsValid() && names[r.owner] {
+			addrs = append(addrs, r.addr)
+		}
+	}
+	return addrs, rcode, nil
+}
+
+// parseResponse reads the questions of a response, the A, AAAA and CNAME
+// records of its answer section, and its RCODE.
+func parseResponse(msg []byte) (recs []record, asked []question, rcode int, err error) {
 	if len(msg) < headerLen || msg[2]&0x80 == 0 {
-		return nil, 0, errMalformed
+		return nil, nil, 0, errMalformed
 	}
 	rcode = int(msg[3] & 0x0F)
 	qd := int(binary.BigEndian.Uint16(msg[4:]))
 	an := int(binary.BigEndian.Uint16(msg[6:]))
 	off := headerLen
 	for i := 0; i < qd; i++ {
-		_, o, err := readName(msg, off)
+		name, o, err := readName(msg, off)
 		if err != nil || o+4 > len(msg) {
-			return nil, rcode, errMalformed
+			return nil, nil, rcode, errMalformed
 		}
+		asked = append(asked, question{name: name, qtype: binary.BigEndian.Uint16(msg[o:])})
 		off = o + 4
 	}
 	for i := 0; i < an; i++ {
-		_, o, err := readName(msg, off)
+		owner, o, err := readName(msg, off)
 		if err != nil || o+10 > len(msg) {
-			return nil, rcode, errMalformed
+			return nil, nil, rcode, errMalformed
 		}
 		typ := binary.BigEndian.Uint16(msg[o:])
 		rdlen := int(binary.BigEndian.Uint16(msg[o+8:]))
 		rd := o + 10
 		if rd+rdlen > len(msg) {
-			return nil, rcode, errMalformed
+			return nil, nil, rcode, errMalformed
 		}
 		switch {
 		case typ == typeA && rdlen == 4:
-			addrs = append(addrs, netip.AddrFrom4([4]byte(msg[rd:rd+4])))
+			recs = append(recs, record{owner: owner, addr: netip.AddrFrom4([4]byte(msg[rd : rd+4]))})
 		case typ == typeAAAA && rdlen == 16:
-			addrs = append(addrs, netip.AddrFrom16([16]byte(msg[rd:rd+16])).Unmap())
+			recs = append(recs, record{owner: owner, addr: netip.AddrFrom16([16]byte(msg[rd : rd+16])).Unmap()})
+		case typ == typeCNAME:
+			target, _, err := readName(msg, rd)
+			if err != nil {
+				return nil, nil, rcode, errMalformed
+			}
+			recs = append(recs, record{owner: owner, cname: target})
 		}
 		off = rd + rdlen
 	}
-	return addrs, rcode, nil
+	return recs, asked, rcode, nil
 }
 
 // reply builds an answerless response to query with the given RCODE,

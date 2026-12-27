@@ -21,6 +21,24 @@ type Stats struct {
 	PktsDropped uint64 `json:"pkts_dropped"`
 }
 
+const hookDevice = 6
+
+// deviceEvent describes a refused device in the kernel's notation: "b 8:0"
+// is /dev/sda.
+func deviceEvent(typ uint8, major, minor, access uint32) Event {
+	kind := "c"
+	if typ == 1 {
+		kind = "b"
+	}
+	mode := ""
+	for i, m := range []string{"m", "r", "w"} {
+		if access&(1<<i) != 0 {
+			mode += m
+		}
+	}
+	return Event{Time: time.Now(), Hook: "device", Verdict: "deny", Proto: "dev-" + mode, Dst: fmt.Sprintf("%s %d:%d", kind, major, minor)}
+}
+
 func hookName(h uint8) string {
 	switch h {
 	case 1:
