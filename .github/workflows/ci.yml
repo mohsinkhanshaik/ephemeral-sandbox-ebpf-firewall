@@ -30,6 +30,11 @@ jobs:
       - name: Unit tests
         run: make test
 
+      - name: Fuzz the DNS and policy parsers briefly
+        run: |
+          go test ./internal/dnsproxy -run '^$' -fuzz '^FuzzWire$' -fuzztime 10s
+          go test ./internal/policy -run '^$' -fuzz '^FuzzPolicy$' -fuzztime 10s
+
       - name: Build
         run: make build
 

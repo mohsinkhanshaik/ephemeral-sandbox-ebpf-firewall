@@ -34,6 +34,13 @@ type Options struct {
 	// to the DNS proxy on 127.0.0.1 (and [::1] if DNSProxyIPv6) at this port.
 	DNSProxyPort uint16
 	DNSProxyIPv6 bool
+	// GuardLocalDNS keeps port 53 on loopback closed unless a rule names it,
+	// even though AllowLoopback opens every other port there.
+	GuardLocalDNS bool
+	// RestrictDevices limits which device nodes the sandbox can open to
+	// Devices.
+	RestrictDevices bool
+	Devices         []Device
 }
 
 // Firewall is a loaded and attached set of eBPF programs for one sandbox.
@@ -77,6 +84,7 @@ func Load(opts Options) (*Firewall, error) {
 		LogAllowed:    b2u(opts.LogAllowed),
 		AllowLoopback: b2u(opts.AllowLoopback),
 		AuditOnly:     b2u(opts.AuditOnly),
+		GuardLocalDns: uint16(b2u(opts.GuardLocalDNS)),
 	}
 	if opts.DNSProxyPort != 0 {
 		settings.DnsRedirect = 1
@@ -100,11 +108,20 @@ func Load(opts Options) (*Firewall, error) {
 		}
 	}
 
-	attach := []struct {
+	if opts.RestrictDevices {
+		for _, d := range opts.Devices {
+			if err := fw.allowDevice(d); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	type hook struct {
 		name string
 		prog *ebpf.Program
 		typ  ebpf.AttachType
-	}{
+	}
+	attach := []hook{
 		{"connect4", fw.objs.SbxConnect4, ebpf.AttachCGroupInet4Connect},
 		{"sendmsg4", fw.objs.SbxSendmsg4, ebpf.AttachCGroupUDP4Sendmsg},
 		{"connect6", fw.objs.SbxConnect6, ebpf.AttachCGroupInet6Connect},
@@ -112,14 +129,12 @@ func Load(opts Options) (*Firewall, error) {
 		{"egress", fw.objs.SbxEgress, ebpf.AttachCGroupInetEgress},
 	}
 	if opts.DNSProxyPort != 0 {
-		attach = append(attach, []struct {
-			name string
-			prog *ebpf.Program
-			typ  ebpf.AttachType
-		}{
-			{"recvmsg4", fw.objs.SbxRecvmsg4, ebpf.AttachCGroupUDP4Recvmsg},
-			{"recvmsg6", fw.objs.SbxRecvmsg6, ebpf.AttachCGroupUDP6Recvmsg},
-		}...)
+		attach = append(attach,
+			hook{"recvmsg4", fw.objs.SbxRecvmsg4, ebpf.AttachCGroupUDP4Recvmsg},
+			hook{"recvmsg6", fw.objs.SbxRecvmsg6, ebpf.AttachCGroupUDP6Recvmsg})
+	}
+	if opts.RestrictDevices {
+		attach = append(attach, hook{"device", fw.objs.SbxDevice, ebpf.AttachCGroupDevice})
 	}
 	for _, a := range attach {
 		l, err := link.AttachCgroup(link.CgroupOptions{
@@ -179,6 +194,9 @@ func (fw *Firewall) Run(fn func(Event)) error {
 }
 
 func toEvent(raw firewallEvent) Event {
+	if raw.Hook == hookDevice {
+		return deviceEvent(raw.Proto, raw.Daddr6[0], raw.Daddr6[1], raw.Daddr6[2])
+	}
 	port := policy.Ntohs(raw.Dport)
 	var addr netip.Addr
 	if raw.Family == 6 {

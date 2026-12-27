@@ -50,6 +50,9 @@ const usage = `sbx - ephemeral sandboxes with an eBPF egress firewall
 
 Usage:
   sbx run [flags] -- <command> [args...]   run a command in a new sandbox
+  sbx list [--json]                        list sandboxes on this host
+  sbx kill ID...                           end running sandboxes
+  sbx gc                                   clean up after an sbx that was killed
   sbx check                                check kernel and cgroup support
   sbx version
 
@@ -72,6 +75,12 @@ func main() {
 		os.Exit(125)
 	case "run":
 		os.Exit(run(os.Args[2:]))
+	case "list", "ls":
+		os.Exit(list(os.Args[2:]))
+	case "kill":
+		os.Exit(kill(os.Args[2:]))
+	case "gc":
+		os.Exit(gc(os.Args[2:]))
 	case "check":
 		os.Exit(check())
 	case "version":
@@ -100,6 +109,9 @@ type summary struct {
 	// Denied lists the most frequent blocked (or, in audit mode, would-be
 	// blocked) destinations: a ready-made starting point for --allow rules.
 	Denied []deniedDest `json:"denied,omitempty"`
+	// EventsNotLogged counts egress and dns events left out of the log because
+	// there were too many. The counters above include them.
+	EventsNotLogged uint64 `json:"events_not_logged,omitempty"`
 }
 
 type deniedDest struct {
@@ -156,6 +168,10 @@ func (d *deniedSet) top(n int) []deniedDest {
 }
 
 func run(args []string) int {
+	// The sandbox dies with the thread that starts it (PDEATHSIG), so that has
+	// to be one that lives as long as sbx.
+	runtime.LockOSThread()
+
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	var allows multiFlag
 	fs.Var(&allows, "allow", "allow egress to `ADDR[/BITS][:PORT]`, [IPV6[/BITS]]:PORT, HOST:PORT or *.DOMAIN:PORT (repeatable)")
@@ -165,10 +181,16 @@ func run(args []string) int {
 	fs.Var(&allowNames, "allow-name", "allow `NAME[:PORT]` or *.DOMAIN[:PORT] by DNS: only allowed names resolve, and their answers are allowed (repeatable)")
 	var dnsUpstreams multiFlag
 	fs.Var(&dnsUpstreams, "dns-upstream", "resolver `ADDR[:PORT]` the DNS proxy forwards to (repeatable; default: /etc/resolv.conf)")
+	dnsBlockPrivate := fs.Bool("dns-block-private", false, "with name rules: do not allow private addresses (10/8, 192.168/16, fc00::/7...) that a name resolves to")
 	auditOnly := fs.Bool("audit-only", false, "do not block anything; log and summarize what would be denied")
 	auditLog := fs.String("audit-log", "", "also append egress events and the summary as JSON lines to `FILE`")
+	writePolicy := fs.String("write-policy", "", "with --audit-only: write the rules this run needed to `FILE`, for --allow-file")
 	readOnly := fs.Bool("read-only", false, "make the host filesystem read-only inside the sandbox (the workspace stays writable)")
 	noSeccomp := fs.Bool("no-seccomp", false, "skip the seccomp filter (e.g. for workloads that need user namespaces)")
+	shareRun := fs.Bool("share-run", false, "keep the host's /run visible, with its control sockets (docker, systemd, D-Bus...)")
+	var allowDevices multiFlag
+	fs.Var(&allowDevices, "allow-device", "allow a device node, `PATH[:rw]` or a glob such as '/dev/dri/*' (repeatable)")
+	allDevices := fs.Bool("all-devices", false, "do not restrict device nodes; as root this includes the host's disks")
 	noHarden := fs.Bool("unsafe-no-harden", false, "exec the workload directly, without the in-sandbox hardening (v0.1 behaviour)")
 	allowDNS := fs.Bool("allow-dns", false, "allow port 53 to the nameservers in /etc/resolv.conf")
 	allowICMP := fs.Bool("allow-icmp", false, "allow ICMP to hosts that are allowed on all ports")
@@ -238,11 +260,35 @@ func run(args []string) int {
 		rules = append(rules, r...)
 		names = append(names, n...)
 	}
-	if len(dnsUpstreams) > 0 && len(names) == 0 {
+	if *writePolicy != "" && !*auditOnly {
+		return fail("invalid flags", errors.New("--write-policy needs --audit-only"))
+	}
+	// A policy in terms of names needs to see the lookups.
+	useProxy := len(names) > 0 || *writePolicy != ""
+	if len(dnsUpstreams) > 0 && !useProxy {
 		return fail("invalid flags", errors.New("--dns-upstream only applies with name rules (--allow-name or --allow '*.domain')"))
 	}
 	if *readOnly && *noHarden {
 		return fail("invalid flags", errors.New("--read-only needs the sandbox hardening; drop --unsafe-no-harden"))
+	}
+
+	if *noHarden && (len(allowDevices) > 0 || *allDevices || *shareRun) {
+		return fail("invalid flags", errors.New("--allow-device, --all-devices and --share-run relax the hardening that --unsafe-no-harden turns off"))
+	}
+	devices := append(firewall.DefaultDevices(), firewall.StdioDevices()...)
+	for _, a := range allowDevices {
+		d, err := firewall.ParseDevice(a)
+		if err != nil {
+			return fail("invalid --allow-device", err)
+		}
+		devices = append(devices, d...)
+	}
+	if *writePolicy != "" { // find out now, not after the run
+		f, err := os.OpenFile(*writePolicy, os.O_WRONLY|os.O_CREATE, 0o644)
+		if err != nil {
+			return fail("open --write-policy", err)
+		}
+		f.Close()
 	}
 
 	// Egress events and the summary go to stderr and, optionally, to a file.
@@ -281,12 +327,15 @@ func run(args []string) int {
 	}
 
 	var mask []string
-	if len(names) > 0 {
+	if !*noHarden && !*shareRun {
+		mask = append(mask, harden.ControlSockets...)
+	}
+	if useProxy {
 		if *noHarden {
 			log.Warn("--unsafe-no-harden: local resolver sockets (nscd, systemd-resolved varlink) stay reachable; " +
 				"names resolved through them bypass the DNS proxy and their addresses stay blocked")
 		} else {
-			mask = harden.ResolverSockets
+			mask = append(mask, harden.ResolverSockets...)
 		}
 	}
 
@@ -305,7 +354,9 @@ func run(args []string) int {
 		Harden:    !*noHarden,
 		ReadOnly:  *readOnly,
 		Mask:      mask,
-		Seccomp:   useSeccomp,
+
+		PrivateRun: !*noHarden && !*shareRun,
+		Seccomp:    useSeccomp,
 	})
 	if sb != nil {
 		defer func() {
@@ -319,13 +370,15 @@ func run(args []string) int {
 	}
 
 	var denied deniedSet
+	var lookups nameLog
+	limit := newLogLimiter(1000, 100)
 
 	// Name rules: the sandbox's DNS goes through a filtering proxy, which
 	// needs its port before the firewall is loaded (the redirect target)
 	// and the firewall before it serves (to open it for answers).
 	var fw *firewall.Firewall
 	var proxy *dnsproxy.Proxy
-	if len(names) > 0 {
+	if useProxy {
 		ups, err := dnsUpstreamAddrs(dnsUpstreams)
 		if err != nil {
 			return fail("dns upstream", err)
@@ -334,6 +387,8 @@ func run(args []string) int {
 			Names:     names,
 			Upstreams: ups,
 			AuditOnly: *auditOnly,
+
+			BlockPrivate: *dnsBlockPrivate,
 			Learn: func(a netip.Addr, port uint16) error {
 				return fw.Allow(policy.Rule{Net: netip.PrefixFrom(a, a.BitLen()), Port: port})
 			},
@@ -341,20 +396,24 @@ func run(args []string) int {
 				if q.Verdict != "allow" {
 					denied.addKey(deniedDest{Dst: q.Name, Proto: "dns"})
 				}
-				answers := make([]string, len(q.Answers))
-				for i, a := range q.Answers {
-					answers[i] = a.String()
+				lookups.add(q)
+				if q.Verdict == "allow" && !*logAllowed && len(q.Refused) == 0 {
+					return
+				}
+				if !limit.allow(time.Now()) {
+					return
 				}
 				attrs := []any{"sandbox", id, "verdict", q.Verdict, "name", q.Name, "type", q.Type,
 					"proto", q.Proto, "rcode", q.Rcode}
-				if len(answers) > 0 {
-					attrs = append(attrs, "answers", answers)
+				if len(q.Answers) > 0 {
+					attrs = append(attrs, "answers", addrStrings(q.Answers))
+				}
+				if len(q.Refused) > 0 {
+					// Loopback, metadata or private addresses: not opened.
+					attrs = append(attrs, "refused", addrStrings(q.Refused))
 				}
 				if q.Err != "" {
 					attrs = append(attrs, "err", q.Err)
-				}
-				if q.Verdict == "allow" && !*logAllowed {
-					return
 				}
 				elog.Info("dns", attrs...)
 			},
@@ -371,6 +430,10 @@ func run(args []string) int {
 		AllowLoopback: !*noLoopback,
 		LogAllowed:    *logAllowed,
 		AuditOnly:     *auditOnly,
+		GuardLocalDNS: !*noLoopback && !opensLoopback(rules),
+
+		RestrictDevices: !*noHarden && !*allDevices,
+		Devices:         devices,
 	}
 	if proxy != nil {
 		fwOpts.DNSProxyPort = proxy.Port()
@@ -406,12 +469,19 @@ func run(args []string) int {
 	go func() {
 		_ = fw.Run(func(e firewall.Event) {
 			denied.add(e)
+			if !limit.allow(e.Time) {
+				return
+			}
+			if e.Hook == "device" {
+				elog.Info("device", "sandbox", id, "verdict", e.Verdict, "access", strings.TrimPrefix(e.Proto, "dev-"), "dev", e.Dst)
+				return
+			}
 			elog.Info("egress", "sandbox", id, "verdict", e.Verdict, "hook", e.Hook, "proto", e.Proto, "dst", e.Dst)
 		})
 	}()
 
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer signal.Stop(sigs)
 
 	cmd, err := sb.Command()
@@ -462,9 +532,35 @@ func run(args []string) int {
 		Stats:     stats,
 		Usage:     sb.Usage(),
 		Denied:    denied.top(20),
+
+		EventsNotLogged: limit.count(),
 	})
 	fmt.Fprintln(auditOut, string(out))
+	if *writePolicy != "" {
+		if err := os.WriteFile(*writePolicy, []byte(lookups.policyFile(command, denied.top(maxDeniedTracked))), 0o644); err != nil {
+			return fail("write --write-policy", err)
+		}
+	}
 	return code
+}
+
+func addrStrings(addrs []netip.Addr) []string {
+	out := make([]string, len(addrs))
+	for i, a := range addrs {
+		out[i] = a.String()
+	}
+	return out
+}
+
+// opensLoopback reports whether the operator allowed a loopback address on
+// every port, DNS included.
+func opensLoopback(rules []policy.Rule) bool {
+	for _, r := range rules {
+		if r.Port == 0 && (r.Net.Overlaps(policy.Loopback().Net) || r.Net.Overlaps(policy.Loopback6().Net)) {
+			return true
+		}
+	}
+	return false
 }
 
 // dnsUpstreamAddrs parses --dns-upstream values, or reads the host's

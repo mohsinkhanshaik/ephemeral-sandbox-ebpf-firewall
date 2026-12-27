@@ -23,6 +23,12 @@ const SeccompSupported = true
 //     kernel attack surface)
 //   - kernel modules, kexec, reboot, swap, clock and accounting control
 //   - keyrings, userfaultfd, open_by_handle_at, fanotify
+//   - sockets other than unix, IPv4, IPv6 and netlink. The firewall hooks see
+//     IP traffic only: a packet socket (AF_PACKET, or the old SOCK_PACKET
+//     type) writes whole frames to the network card, and a vsock talks to the
+//     hypervisor, both past the firewall
+//   - TIOCSTI and TIOCLINUX, which type into the terminal sbx was started
+//     from, as if the user had
 //
 // clone3 and io_uring return ENOSYS rather than EPERM, so libc and runtimes
 // fall back to clone and ordinary I/O, as they do on older kernels.
@@ -40,6 +46,8 @@ const (
 	bpfJSET = 0x40
 	bpfK    = 0x00
 	bpfRET  = 0x06
+	bpfALU  = 0x04
+	bpfAND  = 0x50
 
 	retAllow       = 0x7fff0000 // SECCOMP_RET_ALLOW
 	retErrno       = 0x00050000 // SECCOMP_RET_ERRNO
@@ -48,11 +56,23 @@ const (
 	offNr   = 0  // struct seccomp_data.nr
 	offArch = 4  // .arch
 	offArg0 = 16 // .args[0], low 32 bits on little-endian
+	offArg1 = 24 // .args[1]; the kernel takes these as 32-bit ints, so the high half does not matter
 
 	// CLONE_NEWNS | NEWCGROUP | NEWUTS | NEWIPC | NEWUSER | NEWPID | NEWNET.
 	// (CLONE_NEWTIME shares a bit with CSIGNAL in clone(2) and is clone3-only.)
 	cloneNamespaces = 0x7E020000
 )
+
+// Socket families a sandbox can use; everything else is EAFNOSUPPORT, which
+// programs already handle as "not in this kernel".
+var allowedFamilies = []uint32{unix.AF_UNIX, unix.AF_INET, unix.AF_INET6, unix.AF_NETLINK}
+
+const (
+	sockTypeMask = 0xf // SOCK_NONBLOCK and SOCK_CLOEXEC are above it
+	sockPacket   = 10  // AF_INET + SOCK_PACKET is an alias of AF_PACKET
+)
+
+var deniedIoctls = []uint32{unix.TIOCSTI, unix.TIOCLINUX}
 
 var deniedEPERM = []uintptr{
 	unix.SYS_BPF, unix.SYS_PERF_EVENT_OPEN,
@@ -61,7 +81,7 @@ var deniedEPERM = []uintptr{
 	unix.SYS_UNSHARE, unix.SYS_SETNS,
 	unix.SYS_INIT_MODULE, unix.SYS_FINIT_MODULE, unix.SYS_DELETE_MODULE,
 	unix.SYS_KEXEC_LOAD, unix.SYS_KEXEC_FILE_LOAD, unix.SYS_REBOOT,
-	unix.SYS_SWAPON, unix.SYS_SWAPOFF, unix.SYS_ACCT, unix.SYS_QUOTACTL,
+	unix.SYS_SWAPON, unix.SYS_SWAPOFF, unix.SYS_ACCT, unix.SYS_QUOTACTL, unix.SYS_QUOTACTL_FD,
 	unix.SYS_SETTIMEOFDAY, unix.SYS_CLOCK_SETTIME, unix.SYS_CLOCK_ADJTIME, unix.SYS_ADJTIMEX,
 	unix.SYS_KEYCTL, unix.SYS_ADD_KEY, unix.SYS_REQUEST_KEY,
 	unix.SYS_USERFAULTFD, unix.SYS_OPEN_BY_HANDLE_AT, unix.SYS_LOOKUP_DCOOKIE,
@@ -104,10 +124,32 @@ func Filter() ([]unix.SockFilter, error) {
 	}
 	p = append(p,
 		insn{code: bpfJMP | bpfJEQ | bpfK, k: uint32(unix.SYS_CLONE), jt: "clone"},
+		insn{code: bpfJMP | bpfJEQ | bpfK, k: uint32(unix.SYS_SOCKET), jt: "socket"},
+		insn{code: bpfJMP | bpfJEQ | bpfK, k: uint32(unix.SYS_IOCTL), jt: "ioctl"},
 		stmt(bpfRET|bpfK, retAllow),
+
+		insn{code: bpfLD | bpfW | bpfABS, k: offArg1, label: "ioctl"},
+	)
+	for _, nr := range deniedIoctls {
+		p = append(p, insn{code: bpfJMP | bpfJEQ | bpfK, k: nr, jt: "eperm"})
+	}
+	p = append(p,
+		stmt(bpfRET|bpfK, retAllow),
+
+		insn{code: bpfLD | bpfW | bpfABS, k: offArg1, label: "socket"},
+		stmt(bpfALU|bpfAND|bpfK, sockTypeMask),
+		insn{code: bpfJMP | bpfJEQ | bpfK, k: sockPacket, jt: "family"},
+		stmt(bpfLD|bpfW|bpfABS, offArg0),
+	)
+	for _, f := range allowedFamilies {
+		p = append(p, insn{code: bpfJMP | bpfJEQ | bpfK, k: f, jt: "allow"})
+	}
+	p = append(p,
+		insn{code: bpfRET | bpfK, k: retErrno | uint32(unix.EAFNOSUPPORT), label: "family"},
+
 		insn{code: bpfLD | bpfW | bpfABS, k: offArg0, label: "clone"},
 		insn{code: bpfJMP | bpfJSET | bpfK, k: cloneNamespaces, jt: "eperm"},
-		stmt(bpfRET|bpfK, retAllow),
+		insn{code: bpfRET | bpfK, k: retAllow, label: "allow"},
 		insn{code: bpfRET | bpfK, k: retErrno | uint32(unix.EPERM), label: "eperm"},
 		insn{code: bpfRET | bpfK, k: retErrno | uint32(unix.ENOSYS), label: "enosys"},
 		insn{code: bpfRET | bpfK, k: retKillProcess, label: "kill"},
