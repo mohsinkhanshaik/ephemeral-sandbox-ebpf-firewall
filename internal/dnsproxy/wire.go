@@ -56,11 +56,26 @@ func parseQuery(msg []byte) (id uint16, q question, err error) {
 		return id, q, errMalformed
 	}
 	name, off, err := readName(msg, headerLen)
-	if err != nil || off+4 > len(msg) {
+	if err != nil || off+4 > len(msg) || compressed(msg, headerLen) {
 		return id, q, errMalformed
 	}
 	q = question{name: name, qtype: binary.BigEndian.Uint16(msg[off:]), end: off + 4}
 	return id, q, nil
+}
+
+// compressed reports whether the name at off, which readName accepted, uses a
+// compression pointer. No name comes before the first question, so there it
+// can only point into the header or at bytes after the question. Those differ
+// in our reply, and another parser may read them differently, so the name that
+// was checked would not be the name that is seen.
+func compressed(msg []byte, off int) bool {
+	for msg[off] != 0 {
+		if msg[off]&0xC0 != 0 {
+			return true
+		}
+		off += 1 + int(msg[off])
+	}
+	return false
 }
 
 // readName decodes a possibly compressed name at off and returns the offset

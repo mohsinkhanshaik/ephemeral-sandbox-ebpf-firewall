@@ -156,11 +156,31 @@ func itoa(p uint16) string {
 	return netip.AddrPortFrom(netip.IPv4Unspecified(), p).String()[len("0.0.0.0:"):]
 }
 
+// A name in the question that points at bytes outside it is refused: it would
+// mean something else in the reply.
+func TestQuestionWithPointerIsRefused(t *testing.T) {
+	plain := query(1, "a.example.com", typeA)
+	after := append(append([]byte{}, plain[:headerLen]...), 0xC0, headerLen+6, 0, typeA, 0, 1)
+	after = append(after, wireName("a.example.com")...)
+	header := append(append([]byte{}, plain[:headerLen]...), 0xC0, 6, 0, typeA, 0, 1)
+	partly := append(append([]byte{}, plain[:headerLen]...), 1, 'a', 0xC0, headerLen+8, 0, typeA, 0, 1)
+	partly = append(partly, wireName("example.com")...)
+	for name, q := range map[string][]byte{"after the question": after, "into the header": header, "after a label": partly} {
+		if _, _, err := parseQuery(q); err == nil {
+			t.Errorf("pointer %s was accepted", name)
+		}
+	}
+	if _, q, err := parseQuery(plain); err != nil || q.name != "a.example.com" {
+		t.Errorf("a plain query was refused: %v", err)
+	}
+}
+
 // Whatever the bytes, the parsers must not panic, and must agree on what a
 // query asks.
 func FuzzWire(f *testing.F) {
 	q := query(1, "www.example.com", typeA)
 	f.Add(q, answer(q, netip.MustParseAddr("192.0.2.1")))
+	f.Add(append(append([]byte{}, q[:headerLen]...), 0xC0, headerLen+6, 0, typeA, 0, 1, 1, 'a', 0), []byte{})
 	f.Add([]byte{}, rr(answer(q), "www.example.com", typeCNAME, wireName("x.net")))
 	f.Fuzz(func(t *testing.T, query, resp []byte) {
 		_, qq, err := parseQuery(query)
