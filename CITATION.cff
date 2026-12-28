@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+version: "0.4.0"
+date-released: "2026-12-28"
+title: "sbx: an ephemeral sandbox with an eBPF firewall for untrusted code"
+abstract: "sbx runs untrusted or AI-generated code in a short-lived cgroup v2 sandbox with default-deny network egress enforced by eBPF, a seccomp filter, resource limits and guaranteed teardown."
+authors:
+  - family-names: Shaik
+    given-names: Mohsin Khan
+    orcid: "https://orcid.org/0009-0001-8004-5051"
+repository-code: "https://github.com/mohsinkhanshaik/ephemeral-sandbox-ebpf-firewall"
+url: "https://mohsinkhanshaik.com/projects/ephemeral-sandbox-ebpf-firewall"
+license: MIT
+keywords:
+  - "eBPF"
+  - "sandbox"
+  - "seccomp"
+  - "cgroup v2"
+  - "AI agents"
+  - "Linux security"
